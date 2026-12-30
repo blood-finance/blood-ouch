@@ -114,6 +114,23 @@ priv fn read_appendages_tail(payload: [u8], base_len: u64) -> Vec<u8> fails { Er
     out
 }
 
+priv fn read_optional_appendages_tail(payload: [u8], base_len: u64) -> Vec<u8> fails { Error } {
+    if payload.len() == base_len {
+        return []
+    }
+    if payload.len() < base_len + 2 {
+        fail Error.Truncated
+    }
+    let app_len: u64 = read_u16_be(payload, base_len).to_u64()
+    if app_len > MAX_APPENDAGE_BYTES {
+        fail Error.AppendageTooLarge
+    }
+    check_exact_len(payload.len(), base_len + 2 + app_len)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(app_len)
+    out.push_bytes(payload[base_len + 2..base_len + 2 + app_len])
+    out
+}
+
 priv fn alloc_with_appendages(base_len: u64, appendages: [u8]) -> std.bytes.Bytes fails { Error } {
     if appendages.len() > MAX_APPENDAGE_BYTES {
         fail Error.AppendageTooLarge
@@ -121,9 +138,61 @@ priv fn alloc_with_appendages(base_len: u64, appendages: [u8]) -> std.bytes.Byte
     std.bytes.Bytes.with_capacity(base_len + appendages.len())
 }
 
+priv fn alloc_with_optional_appendages(base_len: u64, appendages: [u8]) -> std.bytes.Bytes fails { Error } {
+    alloc_with_appendages(base_len, appendages)?
+}
+
 priv fn push_appendages_tail(mut out: std.bytes.Bytes, appendages: [u8]) {
     push_u16_be(mut out, appendages.len().to_u16())
     out.push_bytes(appendages)
+}
+
+priv fn push_optional_appendages_tail(mut out: std.bytes.Bytes, appendages: [u8]) {
+    if appendages.len() > 0 {
+        push_u16_be(mut out, appendages.len().to_u16())
+        out.push_bytes(appendages)
+    }
+}
+
+priv fn check_inbound_display(d: Display) fails { Error } {
+    if d == Display.Conformant {
+        fail Error.InvalidDisplay
+    }
+}
+
+priv fn is_valid_bbo_weight(b: u8) -> bool {
+    b == '0' || b == '1' || b == '2' || b == '3' || b == 'S' || b == 'N'
+}
+
+priv fn encode_cancel_reason(r: CancelReason) -> u8 fails { Error } {
+    let b: u8 = r.to_byte()
+    if b < 0x21u8 || b > 0x7Eu8 {
+        fail Error.InvalidCancelReason
+    }
+    b
+}
+
+priv fn encode_liquidity_flag(f: LiquidityFlag) -> u8 fails { Error } {
+    let b: u8 = f.to_byte()
+    if b < 0x20u8 || b > 0x7Eu8 {
+        fail Error.InvalidLiquidityFlag
+    }
+    b
+}
+
+priv fn check_aiq_strategy(b: u8) fails { Error } {
+    if b < 0x20u8 || b > 0x7Eu8 {
+        fail Error.InvalidAsciiField
+    }
+}
+
+priv fn is_unsupported_outbound_type(msg_type: u8) -> bool {
+    msg_type == 'T'
+        || msg_type == 'R'
+        || msg_type == 'X'
+        || msg_type == 'G'
+        || msg_type == 'K'
+        || msg_type == 'Q'
 }
 
 priv fn ensure_appendage_space(current: u64, add: u64) fails { Error } {
@@ -173,6 +242,15 @@ pub fn encode_appendages(items: [Appendage]) -> Vec<u8> fails { Error } {
                 out.push_byte(TAG_MAX_FLOOR)
                 push_u32_be(mut out, floor)
             }
+            .BboWeightIndicator(w) => {
+                if !is_valid_bbo_weight(w) {
+                    fail Error.InvalidAppendage
+                }
+                ensure_appendage_space(out.len(), 3)?
+                out.push_byte(2u8)
+                out.push_byte(TAG_BBO_WEIGHT_INDICATOR)
+                out.push_byte(w)
+            }
             .GroupId(gid) => {
                 ensure_appendage_space(out.len(), 4)?
                 out.push_byte(3u8)
@@ -184,6 +262,7 @@ pub fn encode_appendages(items: [Appendage]) -> Vec<u8> fails { Error } {
                     || tag == TAG_MIN_QTY
                     || tag == TAG_CUSTOMER_TYPE
                     || tag == TAG_MAX_FLOOR
+                    || tag == TAG_BBO_WEIGHT_INDICATOR
                     || tag == TAG_GROUP_ID
                 {
                     fail Error.InvalidAppendage
@@ -250,6 +329,15 @@ pub fn parse_appendages(raw: [u8]) -> Vec<Appendage> fails { Error } {
                 fail Error.InvalidAppendage
             }
             items.push(Appendage.MaxFloor(read_u32_be(raw, val_start)))
+        } else if tag == TAG_BBO_WEIGHT_INDICATOR {
+            if val_len != 1 {
+                fail Error.InvalidAppendage
+            }
+            let w: u8 = raw[val_start]
+            if !is_valid_bbo_weight(w) {
+                fail Error.InvalidAppendage
+            }
+            items.push(Appendage.BboWeightIndicator(w))
         } else if tag == TAG_GROUP_ID {
             if val_len != 2 {
                 fail Error.InvalidAppendage
@@ -273,6 +361,7 @@ pub fn parse_appendages(raw: [u8]) -> Vec<Appendage> fails { Error } {
 pub fn encode_inbound(msg: InboundMessage) -> Vec<u8> fails { Error } {
     match msg {
         .Enter(m) => {
+            check_inbound_display(m.display)?
             let out: std.bytes.Bytes = alloc_with_appendages(ENTER_ORDER_BASE_LEN, m.appendages)?
             out.push_byte('O')
             push_u32_be(mut out, m.user_ref_num)
@@ -290,6 +379,7 @@ pub fn encode_inbound(msg: InboundMessage) -> Vec<u8> fails { Error } {
             out.into_vec()
         }
         .Replace(m) => {
+            check_inbound_display(m.display)?
             let out: std.bytes.Bytes = alloc_with_appendages(REPLACE_ORDER_BASE_LEN, m.appendages)?
             out.push_byte('U')
             push_u32_be(mut out, m.orig_user_ref_num)
@@ -304,18 +394,20 @@ pub fn encode_inbound(msg: InboundMessage) -> Vec<u8> fails { Error } {
             out.into_vec()
         }
         .Cancel(m) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CANCEL_ORDER_LEN)
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(CANCEL_ORDER_LEN, m.appendages)?
             out.push_byte('X')
             push_u32_be(mut out, m.user_ref_num)
             push_u32_be(mut out, m.quantity)
+            push_optional_appendages_tail(mut out, m.appendages)
             out.into_vec()
         }
         .Modify(m) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MODIFY_ORDER_LEN)
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(MODIFY_ORDER_LEN, m.appendages)?
             out.push_byte('M')
             push_u32_be(mut out, m.user_ref_num)
             out.push_byte(m.side.to_byte())
             push_u32_be(mut out, m.quantity)
+            push_optional_appendages_tail(mut out, m.appendages)
             out.into_vec()
         }
     }
@@ -338,6 +430,7 @@ pub fn parse_inbound(payload: [u8]) -> InboundMessage fails { Error } {
             let price: u64 = read_u64_be(payload, 18)
             let time_in_force: TimeInForce = TimeInForce.from_byte(payload[26])?
             let display: Display = Display.from_byte(payload[27])?
+            check_inbound_display(display)?
             let capacity: Capacity = Capacity.from_byte(payload[28])?
             let intermarket_sweep_eligibility: IsoEligibility = IsoEligibility.from_byte(payload[29])?
             let cross_type: CrossType = CrossType.from_byte(payload[30])?
@@ -365,6 +458,7 @@ pub fn parse_inbound(payload: [u8]) -> InboundMessage fails { Error } {
             let price: u64 = read_u64_be(payload, 13)
             let time_in_force: TimeInForce = TimeInForce.from_byte(payload[21])?
             let display: Display = Display.from_byte(payload[22])?
+            check_inbound_display(display)?
             let intermarket_sweep_eligibility: IsoEligibility = IsoEligibility.from_byte(payload[23])?
             let cl_ord_id: str = read_ascii_padded(payload, 24, CL_ORD_ID_LEN, true)?
             InboundMessage.Replace(ReplaceOrder {
@@ -380,18 +474,20 @@ pub fn parse_inbound(payload: [u8]) -> InboundMessage fails { Error } {
             })
         }
         'X' => {
-            check_exact_len(payload.len(), CANCEL_ORDER_LEN)?
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, CANCEL_ORDER_LEN)?
             InboundMessage.Cancel(CancelOrder {
                 user_ref_num: read_u32_be(payload, 1),
                 quantity: read_u32_be(payload, 5),
+                appendages,
             })
         }
         'M' => {
-            check_exact_len(payload.len(), MODIFY_ORDER_LEN)?
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, MODIFY_ORDER_LEN)?
             InboundMessage.Modify(ModifyOrder {
                 user_ref_num: read_u32_be(payload, 1),
                 side: Side.from_byte(payload[5])?,
                 quantity: read_u32_be(payload, 6),
+                appendages,
             })
         }
         _ => fail Error.UnknownMessageType
@@ -402,8 +498,8 @@ pub fn parse_inbound(payload: [u8]) -> InboundMessage fails { Error } {
 // Direction-Separated Outbound OUCH 5.0 Codec (Exchange -> Client)
 // =============================================================================
 
-/// Encodes an outbound OUCH 5.0 message (`S`, `A`, `U`, `C`, `E`, `B`, `J`) into canonical
-/// big-endian wire bytes.
+/// Encodes an outbound OUCH 5.0 message (`S`, `A`, `U`, `C`, `D`, `E`, `B`, `J`, `P`, `I`, `M`,
+/// or `Unsupported`) into canonical big-endian wire bytes.
 pub fn encode_outbound(msg: OutboundMessage) -> Vec<u8> fails { Error } {
     match msg {
         .SystemEvent(m) => {
@@ -455,50 +551,111 @@ pub fn encode_outbound(msg: OutboundMessage) -> Vec<u8> fails { Error } {
             out.into_vec()
         }
         .Canceled(m) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ORDER_CANCELED_LEN)
+            let reason_byte: u8 = encode_cancel_reason(m.reason)?
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(ORDER_CANCELED_LEN, m.appendages)?
             out.push_byte('C')
             push_u64_be(mut out, m.timestamp_ns)
             push_u32_be(mut out, m.user_ref_num)
             push_u32_be(mut out, m.decrement_shares)
-            out.push_byte(m.reason.to_byte())
+            out.push_byte(reason_byte)
+            push_optional_appendages_tail(mut out, m.appendages)
+            out.into_vec()
+        }
+        .AiqCanceled(m) => {
+            let reason_byte: u8 = encode_cancel_reason(m.reason)?
+            let liq_byte: u8 = encode_liquidity_flag(m.liquidity_flag)?
+            check_aiq_strategy(m.aiq_strategy)?
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(AIQ_CANCELED_BASE_LEN, m.appendages)?
+            out.push_byte('D')
+            push_u64_be(mut out, m.timestamp_ns)
+            push_u32_be(mut out, m.user_ref_num)
+            push_u32_be(mut out, m.decrement_shares)
+            out.push_byte(reason_byte)
+            push_u32_be(mut out, m.qty_prevented)
+            push_u64_be(mut out, m.exec_price)
+            out.push_byte(liq_byte)
+            out.push_byte(m.aiq_strategy)
+            push_optional_appendages_tail(mut out, m.appendages)
             out.into_vec()
         }
         .Executed(m) => {
+            let liq_byte: u8 = encode_liquidity_flag(m.liquidity_flag)?
             let out: std.bytes.Bytes = alloc_with_appendages(ORDER_EXECUTED_BASE_LEN, m.appendages)?
             out.push_byte('E')
             push_u64_be(mut out, m.timestamp_ns)
             push_u32_be(mut out, m.user_ref_num)
             push_u32_be(mut out, m.executed_shares)
             push_u64_be(mut out, m.execution_price)
-            out.push_byte(m.liquidity_flag.to_byte())
+            out.push_byte(liq_byte)
             push_u64_be(mut out, m.match_number)
             push_appendages_tail(mut out, m.appendages)
             out.into_vec()
         }
         .BrokenTrade(m) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BROKEN_TRADE_LEN)
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(BROKEN_TRADE_LEN, m.appendages)?
             out.push_byte('B')
             push_u64_be(mut out, m.timestamp_ns)
             push_u32_be(mut out, m.user_ref_num)
             push_u64_be(mut out, m.match_number)
             out.push_byte(m.reason.to_byte())
             push_ascii_padded(mut out, m.cl_ord_id, CL_ORD_ID_LEN, true)?
+            push_optional_appendages_tail(mut out, m.appendages)
             out.into_vec()
         }
         .Rejected(m) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ORDER_REJECTED_LEN)
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(ORDER_REJECTED_LEN, m.appendages)?
             out.push_byte('J')
             push_u64_be(mut out, m.timestamp_ns)
             push_u32_be(mut out, m.user_ref_num)
             push_u16_be(mut out, m.reason)
             push_ascii_padded(mut out, m.cl_ord_id, CL_ORD_ID_LEN, true)?
+            push_optional_appendages_tail(mut out, m.appendages)
+            out.into_vec()
+        }
+        .CancelPending(m) => {
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(CANCEL_PENDING_BASE_LEN, m.appendages)?
+            out.push_byte('P')
+            push_u64_be(mut out, m.timestamp_ns)
+            push_u32_be(mut out, m.user_ref_num)
+            push_optional_appendages_tail(mut out, m.appendages)
+            out.into_vec()
+        }
+        .CancelReject(m) => {
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(CANCEL_REJECT_BASE_LEN, m.appendages)?
+            out.push_byte('I')
+            push_u64_be(mut out, m.timestamp_ns)
+            push_u32_be(mut out, m.user_ref_num)
+            push_optional_appendages_tail(mut out, m.appendages)
+            out.into_vec()
+        }
+        .Modified(m) => {
+            let out: std.bytes.Bytes = alloc_with_optional_appendages(ORDER_MODIFIED_BASE_LEN, m.appendages)?
+            out.push_byte('M')
+            push_u64_be(mut out, m.timestamp_ns)
+            push_u32_be(mut out, m.user_ref_num)
+            out.push_byte(m.side.to_byte())
+            push_u32_be(mut out, m.quantity)
+            push_optional_appendages_tail(mut out, m.appendages)
+            out.into_vec()
+        }
+        .Unsupported { msg_type, raw } => {
+            if !is_unsupported_outbound_type(msg_type) {
+                fail Error.UnknownMessageType
+            }
+            if raw.len() >= MAX_SOUPBIN_PAYLOAD {
+                fail Error.InvalidSoupBinPacket
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + raw.len())
+            out.push_byte(msg_type)
+            out.push_bytes(raw)
             out.into_vec()
         }
     }
 }
 
-/// Parses an outbound OUCH 5.0 wire message (`S`, `A`, `U`, `C`, `E`, `B`, `J`) with strict length,
-/// enum, ASCII, and appendage-bound validation.
+/// Parses an outbound OUCH 5.0 wire message (`S`, `A`, `U`, `C`, `D`, `E`, `B`, `J`, `P`, `I`,
+/// `M`, or spec-defined `Unsupported` types `'T'`/`'R'`/`'X'`/`'G'`/`'K'`/`'Q'`) with strict
+/// length, enum, ASCII, and appendage-bound validation.
 pub fn parse_outbound(payload: [u8]) -> OutboundMessage fails { Error } {
     if payload.len() == 0 {
         fail Error.Truncated
@@ -583,12 +740,31 @@ pub fn parse_outbound(payload: [u8]) -> OutboundMessage fails { Error } {
             })
         }
         'C' => {
-            check_exact_len(payload.len(), ORDER_CANCELED_LEN)?
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, ORDER_CANCELED_LEN)?
             OutboundMessage.Canceled(OrderCanceled {
                 timestamp_ns: read_u64_be(payload, 1),
                 user_ref_num: read_u32_be(payload, 9),
                 decrement_shares: read_u32_be(payload, 13),
                 reason: CancelReason.from_byte(payload[17])?,
+                appendages,
+            })
+        }
+        'D' => {
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, AIQ_CANCELED_BASE_LEN)?
+            let reason: CancelReason = CancelReason.from_byte(payload[17])?
+            let liquidity_flag: LiquidityFlag = LiquidityFlag.from_byte(payload[30])?
+            let aiq_strategy: u8 = payload[31]
+            check_aiq_strategy(aiq_strategy)?
+            OutboundMessage.AiqCanceled(AiqCanceled {
+                timestamp_ns: read_u64_be(payload, 1),
+                user_ref_num: read_u32_be(payload, 9),
+                decrement_shares: read_u32_be(payload, 13),
+                reason,
+                qty_prevented: read_u32_be(payload, 18),
+                exec_price: read_u64_be(payload, 22),
+                liquidity_flag,
+                aiq_strategy,
+                appendages,
             })
         }
         'E' => {
@@ -604,24 +780,63 @@ pub fn parse_outbound(payload: [u8]) -> OutboundMessage fails { Error } {
             })
         }
         'B' => {
-            check_exact_len(payload.len(), BROKEN_TRADE_LEN)?
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, BROKEN_TRADE_LEN)?
             OutboundMessage.BrokenTrade(BrokenTrade {
                 timestamp_ns: read_u64_be(payload, 1),
                 user_ref_num: read_u32_be(payload, 9),
                 match_number: read_u64_be(payload, 13),
                 reason: BrokenTradeReason.from_byte(payload[21])?,
                 cl_ord_id: read_ascii_padded(payload, 22, CL_ORD_ID_LEN, true)?,
+                appendages,
             })
         }
         'J' => {
-            check_exact_len(payload.len(), ORDER_REJECTED_LEN)?
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, ORDER_REJECTED_LEN)?
             OutboundMessage.Rejected(OrderRejected {
                 timestamp_ns: read_u64_be(payload, 1),
                 user_ref_num: read_u32_be(payload, 9),
                 reason: read_u16_be(payload, 13),
                 cl_ord_id: read_ascii_padded(payload, 15, CL_ORD_ID_LEN, true)?,
+                appendages,
             })
         }
-        _ => fail Error.UnknownMessageType
+        'P' => {
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, CANCEL_PENDING_BASE_LEN)?
+            OutboundMessage.CancelPending(CancelPending {
+                timestamp_ns: read_u64_be(payload, 1),
+                user_ref_num: read_u32_be(payload, 9),
+                appendages,
+            })
+        }
+        'I' => {
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, CANCEL_REJECT_BASE_LEN)?
+            OutboundMessage.CancelReject(CancelReject {
+                timestamp_ns: read_u64_be(payload, 1),
+                user_ref_num: read_u32_be(payload, 9),
+                appendages,
+            })
+        }
+        'M' => {
+            let appendages: Vec<u8> = read_optional_appendages_tail(payload, ORDER_MODIFIED_BASE_LEN)?
+            OutboundMessage.Modified(OrderModified {
+                timestamp_ns: read_u64_be(payload, 1),
+                user_ref_num: read_u32_be(payload, 9),
+                side: Side.from_byte(payload[13])?,
+                quantity: read_u32_be(payload, 14),
+                appendages,
+            })
+        }
+        _ => {
+            if !is_unsupported_outbound_type(msg_type) {
+                fail Error.UnknownMessageType
+            }
+            if payload.len() > MAX_SOUPBIN_PAYLOAD {
+                fail Error.InvalidSoupBinPacket
+            }
+            let tail: [u8] = payload[1..payload.len()]
+            let raw: Vec<u8> = Vec.with_capacity<u8>(tail.len())
+            raw.push_bytes(tail)
+            OutboundMessage.Unsupported { msg_type, raw: move raw }
+        }
     }
 }

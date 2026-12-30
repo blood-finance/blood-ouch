@@ -73,7 +73,8 @@ impl TimeInForce {
 enum Display {
     Visible,
     Hidden,
-    NonDisplay,
+    Attributable,
+    Conformant,
 }
 
 impl Display {
@@ -81,14 +82,16 @@ impl Display {
         match self {
             Display::Visible => b'Y',
             Display::Hidden => b'N',
-            Display::NonDisplay => b'Z',
+            Display::Attributable => b'A',
+            Display::Conformant => b'Z',
         }
     }
     fn from_byte(b: u8) -> Result<Self, &'static str> {
         match b {
             b'Y' => Ok(Display::Visible),
             b'N' => Ok(Display::Hidden),
-            b'Z' => Ok(Display::NonDisplay),
+            b'A' => Ok(Display::Attributable),
+            b'Z' => Ok(Display::Conformant),
             _ => Err("bad display"),
         }
     }
@@ -152,6 +155,8 @@ enum CrossType {
     HaltIpo,
     Supplemental,
     Retail,
+    ExtendedLife,
+    AfterHoursClose,
 }
 
 impl CrossType {
@@ -163,6 +168,8 @@ impl CrossType {
             CrossType::HaltIpo => b'H',
             CrossType::Supplemental => b'S',
             CrossType::Retail => b'R',
+            CrossType::ExtendedLife => b'E',
+            CrossType::AfterHoursClose => b'A',
         }
     }
     fn from_byte(b: u8) -> Result<Self, &'static str> {
@@ -173,6 +180,8 @@ impl CrossType {
             b'H' => Ok(CrossType::HaltIpo),
             b'S' => Ok(CrossType::Supplemental),
             b'R' => Ok(CrossType::Retail),
+            b'E' => Ok(CrossType::ExtendedLife),
+            b'A' => Ok(CrossType::AfterHoursClose),
             _ => Err("bad cross"),
         }
     }
@@ -210,9 +219,13 @@ enum CancelReason {
     SelfMatchPrevention,
     SystemCancel,
     Closed,
-    CrossCanceled,
+    PostOnlyCancel,
+    MaxOrderSize,
     MarketCollars,
     Halted,
+    OpenProtection,
+    RiskCancel,
+    Other(u8),
 }
 
 impl CancelReason {
@@ -222,13 +235,17 @@ impl CancelReason {
             CancelReason::ImmediateOrCancel => b'I',
             CancelReason::Timeout => b'T',
             CancelReason::Supervisory => b'S',
-            CancelReason::RegulatoryRestriction => b'Q',
-            CancelReason::SelfMatchPrevention => b'D',
+            CancelReason::RegulatoryRestriction => b'D',
+            CancelReason::SelfMatchPrevention => b'Q',
             CancelReason::SystemCancel => b'Z',
             CancelReason::Closed => b'E',
-            CancelReason::CrossCanceled => b'F',
+            CancelReason::PostOnlyCancel => b'F',
+            CancelReason::MaxOrderSize => b'G',
             CancelReason::MarketCollars => b'K',
             CancelReason::Halted => b'H',
+            CancelReason::OpenProtection => b'X',
+            CancelReason::RiskCancel => b'e',
+            CancelReason::Other(b) => b,
         }
     }
     fn from_byte(b: u8) -> Result<Self, &'static str> {
@@ -237,13 +254,17 @@ impl CancelReason {
             b'I' => Ok(CancelReason::ImmediateOrCancel),
             b'T' => Ok(CancelReason::Timeout),
             b'S' => Ok(CancelReason::Supervisory),
-            b'Q' => Ok(CancelReason::RegulatoryRestriction),
-            b'D' => Ok(CancelReason::SelfMatchPrevention),
+            b'D' => Ok(CancelReason::RegulatoryRestriction),
+            b'Q' => Ok(CancelReason::SelfMatchPrevention),
             b'Z' => Ok(CancelReason::SystemCancel),
             b'E' => Ok(CancelReason::Closed),
-            b'F' => Ok(CancelReason::CrossCanceled),
+            b'F' => Ok(CancelReason::PostOnlyCancel),
+            b'G' => Ok(CancelReason::MaxOrderSize),
             b'K' => Ok(CancelReason::MarketCollars),
             b'H' => Ok(CancelReason::Halted),
+            b'X' => Ok(CancelReason::OpenProtection),
+            b'e' => Ok(CancelReason::RiskCancel),
+            0x21..=0x7E => Ok(CancelReason::Other(b)),
             _ => Err("bad cancel reason"),
         }
     }
@@ -253,11 +274,14 @@ impl CancelReason {
 enum LiquidityFlag {
     Added,
     Removed,
+    NonDisplayedAdding,
     OpeningCross,
     OpeningImbalanceOnly,
     ClosingCross,
+    ClosingImbalanceOnly,
     HaltIpoCross,
-    ExtendedTradingClose,
+    HaltIpoImbalanceOnly,
+    Other(u8),
 }
 
 impl LiquidityFlag {
@@ -265,22 +289,28 @@ impl LiquidityFlag {
         match self {
             LiquidityFlag::Added => b'A',
             LiquidityFlag::Removed => b'R',
+            LiquidityFlag::NonDisplayedAdding => b'J',
             LiquidityFlag::OpeningCross => b'O',
             LiquidityFlag::OpeningImbalanceOnly => b'M',
             LiquidityFlag::ClosingCross => b'C',
+            LiquidityFlag::ClosingImbalanceOnly => b'L',
             LiquidityFlag::HaltIpoCross => b'H',
-            LiquidityFlag::ExtendedTradingClose => b'X',
+            LiquidityFlag::HaltIpoImbalanceOnly => b'K',
+            LiquidityFlag::Other(b) => b,
         }
     }
     fn from_byte(b: u8) -> Result<Self, &'static str> {
         match b {
             b'A' => Ok(LiquidityFlag::Added),
             b'R' => Ok(LiquidityFlag::Removed),
+            b'J' => Ok(LiquidityFlag::NonDisplayedAdding),
             b'O' => Ok(LiquidityFlag::OpeningCross),
             b'M' => Ok(LiquidityFlag::OpeningImbalanceOnly),
             b'C' => Ok(LiquidityFlag::ClosingCross),
+            b'L' => Ok(LiquidityFlag::ClosingImbalanceOnly),
             b'H' => Ok(LiquidityFlag::HaltIpoCross),
-            b'X' => Ok(LiquidityFlag::ExtendedTradingClose),
+            b'K' => Ok(LiquidityFlag::HaltIpoImbalanceOnly),
+            0x20..=0x7E => Ok(LiquidityFlag::Other(b)),
             _ => Err("bad liq"),
         }
     }
@@ -344,6 +374,7 @@ enum OutboundMessage {
         user_ref_num: u32,
         decrement_shares: u32,
         reason: CancelReason,
+        appendages: Vec<u8>,
     },
     Executed {
         timestamp_ns: u64,
@@ -359,6 +390,7 @@ enum OutboundMessage {
         user_ref_num: u32,
         reason: u16,
         cl_ord_id: String,
+        appendages: Vec<u8>,
     },
 }
 
@@ -431,7 +463,30 @@ fn read_appendages_tail(d: &[u8], base_len: usize) -> Result<Vec<u8>, &'static s
     Ok(d[base_len..base_len + app_len].to_vec())
 }
 
+fn read_optional_appendages_tail(d: &[u8], base_len: usize) -> Result<Vec<u8>, &'static str> {
+    if d.len() < base_len {
+        return Err("truncated");
+    }
+    if d.len() == base_len {
+        return Ok(Vec::new());
+    }
+    if d.len() < base_len + 2 {
+        return Err("truncated");
+    }
+    let app_len = read_u16_be(d, base_len) as usize;
+    if app_len > MAX_APPENDAGE_BYTES {
+        return Err("app too large");
+    }
+    if d.len() != base_len + 2 + app_len {
+        return Err("len mismatch");
+    }
+    Ok(d[base_len + 2..base_len + 2 + app_len].to_vec())
+}
+
 fn encode_enter_order(m: &EnterOrder) -> Result<Vec<u8>, &'static str> {
+    if m.display == Display::Conformant {
+        return Err("outbound-only display");
+    }
     if m.appendages.len() > MAX_APPENDAGE_BYTES {
         return Err("app too large");
     }
@@ -458,6 +513,10 @@ fn parse_enter_order(d: &[u8]) -> Result<EnterOrder, &'static str> {
         return Err("bad type");
     }
     let appendages = read_appendages_tail(d, ENTER_ORDER_BASE_LEN)?;
+    let display = Display::from_byte(d[27])?;
+    if display == Display::Conformant {
+        return Err("outbound-only display");
+    }
     Ok(EnterOrder {
         user_ref_num: read_u32_be(d, 1),
         side: Side::from_byte(d[5])?,
@@ -465,7 +524,7 @@ fn parse_enter_order(d: &[u8]) -> Result<EnterOrder, &'static str> {
         symbol: read_ascii_padded(d, 10, 8, false)?,
         price: read_u64_be(d, 18),
         time_in_force: TimeInForce::from_byte(d[26])?,
-        display: Display::from_byte(d[27])?,
+        display,
         capacity: Capacity::from_byte(d[28])?,
         iso: IsoEligibility::from_byte(d[29])?,
         cross_type: CrossType::from_byte(d[30])?,
@@ -521,14 +580,13 @@ fn parse_outbound(d: &[u8]) -> Result<OutboundMessage, &'static str> {
             })
         }
         b'C' => {
-            if d.len() != ORDER_CANCELED_LEN {
-                return Err("bad c len");
-            }
+            let appendages = read_optional_appendages_tail(d, ORDER_CANCELED_LEN)?;
             Ok(OutboundMessage::Canceled {
                 timestamp_ns: read_u64_be(d, 1),
                 user_ref_num: read_u32_be(d, 9),
                 decrement_shares: read_u32_be(d, 13),
                 reason: CancelReason::from_byte(d[17])?,
+                appendages,
             })
         }
         b'E' => {
@@ -544,14 +602,13 @@ fn parse_outbound(d: &[u8]) -> Result<OutboundMessage, &'static str> {
             })
         }
         b'J' => {
-            if d.len() != ORDER_REJECTED_LEN {
-                return Err("bad j len");
-            }
+            let appendages = read_optional_appendages_tail(d, ORDER_REJECTED_LEN)?;
             Ok(OutboundMessage::Rejected {
                 timestamp_ns: read_u64_be(d, 1),
                 user_ref_num: read_u32_be(d, 9),
                 reason: read_u16_be(d, 13),
                 cl_ord_id: read_ascii_padded(d, 15, 14, true)?,
+                appendages,
             })
         }
         _ => Err("unknown"),

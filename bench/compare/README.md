@@ -1,6 +1,6 @@
 # `blood-ouch` — Cross-Language Comparison Harness
 
-Reproducible apples-to-apples benchmarks comparing pre-alpha **Blood `0.0.26` (`-O3`)** against **Rust `1.100.1` (`-C opt-level=3`)** and **Python `3.15.3` (stdlib `struct`)** on identical NASDAQ OUCH 5.0 100-message binary encode/decode batches with exact cross-language checksum parity.
+Reproducible apples-to-apples benchmarks comparing pre-alpha **Blood `0.0.26` (`-O3`)** against **Rust `1.100.1` (`-C opt-level=3`)** and **Python `3.12.11` (stdlib `struct`)** on identical NASDAQ OUCH 5.0 100-message binary encode/decode batches with exact cross-language checksum parity.
 
 ## How to Reproduce
 
@@ -10,10 +10,10 @@ Reproducible apples-to-apples benchmarks comparing pre-alpha **Blood `0.0.26` (`
 
 ## Measured Results (Apple M4 Max)
 
-| Workload | Exact Checksum | Blood `0.0.26` (`-O3`) | Rust `1.100.1` (`-O3`, owned `String`) | Python `3.15.3` (stdlib `struct`) | Honest Takeaway |
+| Workload | Exact Checksum | Blood `0.0.26` (`-O3`) | Rust `1.100.1` (`-O3`, owned `String`) | Python `3.12.11` (stdlib `struct`) | Honest Takeaway |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`roundtrip_enter_order_100`** *(100 OUCH 5.0 `O` Enter Order encode + decode roundtrips, 25% carrying a 6B `MinQty` appendage, full ASCII/enum/appendage validation)* | `185713350` | **5,721.3 ns** *(57.2 ns/msg, 1.8 MiB RSS)* | **10,411.6 ns** *(104.1 ns/msg)* | 235,811.5 ns *(2,358.1 ns/msg)* | Blood is **1.82x faster than idiomatic owned-`String` Rust** and **41.2x faster than Python**. |
-| **`decode_outbound_100`** *(100 mixed OUCH 5.0 outbound frames: 20 each of `A` Accepted, `E` Executed, `U` Replaced, `C` Canceled, `J` Rejected)* | `162611310` | **1,818.7 ns** *(18.2 ns/msg, ~55.0M msgs/s, 1.8 MiB RSS)* | **2,904.1 ns** *(29.0 ns/msg)* | 65,581.4 ns *(655.8 ns/msg)* | Blood is **1.60x faster than idiomatic owned-`String` Rust** and **36.1x faster than Python**. |
+| **`roundtrip_enter_order_100`** *(100 OUCH 5.0 `O` Enter Order encode + decode roundtrips, 25% carrying a 6B `MinQty` appendage, full ASCII/enum/appendage validation)* | `185713350` | **5,945.7 ns** *(59.5 ns/msg, 1.8 MiB RSS)* | **10,450.9 ns** *(104.5 ns/msg)* | 256,289.9 ns *(2,562.9 ns/msg)* | Blood is **1.76x faster than idiomatic owned-`String` Rust** and **43.1x faster than Python**. |
+| **`decode_outbound_100`** *(100 mixed OUCH 5.0 outbound frames: 20 each of `A` Accepted, `E` Executed, `U` Replaced, `C` Canceled, `J` Rejected)* | `162611310` | **2,255.2 ns** *(22.6 ns/msg, ~44.3M msgs/s, 1.8 MiB RSS)* | **3,209.7 ns** *(32.1 ns/msg)* | 77,603.1 ns *(776.0 ns/msg)* | Blood is **1.42x faster than idiomatic owned-`String` Rust** and **34.4x faster than Python**. |
 
 ## Fairness & Caveats
 

@@ -43,13 +43,15 @@ pub struct LoginAccepted {
     pub sequence_number: u64
 }
 
-/// SoupBinTCP 4.0 framed packet (`2-byte BE length + 1-byte packet type + payload`).
+/// SoupBinTCP 3.00/4.0 framed packet (`2-byte BE length + 1-byte packet type + payload`).
 @derive(Eq, Show)
 pub enum SoupBinPacket {
+    Debug(Vec<u8>)
     UnsequencedData(Vec<u8>)
     SequencedData(Vec<u8>)
     ClientHeartbeat
     ServerHeartbeat
+    EndOfSession
     LoginRequest(LoginRequest)
     LoginAccepted(LoginAccepted)
     LoginRejected(LoginRejectReason)
@@ -62,6 +64,45 @@ priv const SOUPBIN_SESSION_LEN: u64 = 10
 priv const SOUPBIN_SEQ_LEN: u64 = 20
 priv const SOUPBIN_LOGIN_REQ_PAYLOAD_LEN: u64 = 46
 priv const SOUPBIN_LOGIN_ACC_PAYLOAD_LEN: u64 = 30
+
+priv fn push_ascii_left_padded(mut out: std.bytes.Bytes, value: str, width: u64) fails { Error } {
+    let raw: [u8] = value
+    let n: u64 = raw.len()
+    if n > width {
+        fail Error.FieldTooLong
+    }
+    if n == 0 || raw[0] == ' ' || raw[n - 1] == ' ' {
+        fail Error.InvalidAsciiField
+    }
+    for i in 0..n {
+        let ch: u8 = raw[i]
+        if ch < 0x20u8 || ch > 0x7Eu8 {
+            fail Error.InvalidAsciiField
+        }
+    }
+    for _ in n..width {
+        out.push_byte(' ')
+    }
+    out.push_bytes(raw)
+}
+
+priv fn read_ascii_left_padded(data: [u8], off: u64, width: u64) -> str fails { Error } {
+    let slice: [u8] = data[off..off + width]
+    for i in 0..width {
+        let ch: u8 = slice[i]
+        if ch < 0x20u8 || ch > 0x7Eu8 {
+            fail Error.InvalidAsciiField
+        }
+    }
+    let start: u64 = 0
+    while start < width && slice[start] == ' ' {
+        start += 1
+    }
+    if start == width || slice[width - 1] == ' ' {
+        fail Error.InvalidAsciiField
+    }
+    std.text.from_utf8_slice(slice[start..width]) ?? fail Error.InvalidAsciiField
+}
 
 priv fn push_seq_20(mut out: std.bytes.Bytes, value: u64) {
     let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SOUPBIN_SEQ_LEN)
@@ -117,9 +158,10 @@ priv fn encode_soupbin_data(pkt_type: u8, payload: [u8]) -> Vec<u8> fails { Erro
     out.into_vec()
 }
 
-/// Encodes a `SoupBinPacket` into a canonical big-endian SoupBinTCP 4.0 wire frame.
+/// Encodes a `SoupBinPacket` into a canonical big-endian SoupBinTCP 3.00/4.0 wire frame.
 pub fn encode_soupbin(pkt: SoupBinPacket) -> Vec<u8> fails { Error } {
     match pkt {
+        .Debug(payload) => encode_soupbin_data('+', payload)?
         .UnsequencedData(payload) => encode_soupbin_data('U', payload)?
         .SequencedData(payload) => encode_soupbin_data('S', payload)?
         .ClientHeartbeat => {
@@ -130,6 +172,11 @@ pub fn encode_soupbin(pkt: SoupBinPacket) -> Vec<u8> fails { Error } {
         .ServerHeartbeat => {
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
             push_soupbin_header(mut out, 'H', 0)
+            out.into_vec()
+        }
+        .EndOfSession => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+            push_soupbin_header(mut out, 'Z', 0)
             out.into_vec()
         }
         .LoginRequest(req) => {
@@ -144,7 +191,7 @@ pub fn encode_soupbin(pkt: SoupBinPacket) -> Vec<u8> fails { Error } {
         .LoginAccepted(acc) => {
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)
             push_soupbin_header(mut out, 'A', SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)
-            push_ascii_padded(mut out, acc.session, SOUPBIN_SESSION_LEN, false)?
+            push_ascii_left_padded(mut out, acc.session, SOUPBIN_SESSION_LEN)?
             push_seq_20(mut out, acc.sequence_number)
             out.into_vec()
         }
@@ -164,6 +211,11 @@ pub fn encode_soupbin(pkt: SoupBinPacket) -> Vec<u8> fails { Error } {
 
 priv fn decode_soupbin_body(pkt_type: u8, payload: [u8]) -> SoupBinPacket fails { Error } {
     match pkt_type {
+        '+' => {
+            let data: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+            data.push_bytes(payload)
+            SoupBinPacket.Debug(move data)
+        }
         'U' => {
             let data: Vec<u8> = Vec.with_capacity<u8>(payload.len())
             data.push_bytes(payload)
@@ -186,6 +238,12 @@ priv fn decode_soupbin_body(pkt_type: u8, payload: [u8]) -> SoupBinPacket fails 
             }
             SoupBinPacket.ServerHeartbeat
         }
+        'Z' => {
+            if payload.len() != 0 {
+                fail Error.TrailingBytes
+            }
+            SoupBinPacket.EndOfSession
+        }
         'O' => {
             if payload.len() != 0 {
                 fail Error.TrailingBytes
@@ -204,7 +262,7 @@ priv fn decode_soupbin_body(pkt_type: u8, payload: [u8]) -> SoupBinPacket fails 
         'A' => {
             check_exact_len(payload.len(), SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)?
             SoupBinPacket.LoginAccepted(LoginAccepted {
-                session: read_ascii_padded(payload, 0, SOUPBIN_SESSION_LEN, false)?,
+                session: read_ascii_left_padded(payload, 0, SOUPBIN_SESSION_LEN)?,
                 sequence_number: read_seq_20(payload, 10)?,
             })
         }

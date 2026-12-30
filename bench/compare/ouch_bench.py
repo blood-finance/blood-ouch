@@ -10,13 +10,12 @@ SYMBOLS = ("AAPL", "MSFT", "NVDA", "AMZN")
 SIDES = (b"B", b"S", b"T", b"E")
 VALID_SIDES = frozenset(b"BSTE")
 VALID_TIF = frozenset(b"0356E")
-VALID_DISPLAY = frozenset(b"YNZ")
+VALID_INBOUND_DISPLAY = frozenset(b"YNA")
+VALID_OUTBOUND_DISPLAY = frozenset(b"YNAZ")
 VALID_CAP = frozenset(b"APRO")
 VALID_ISO = frozenset(b"YN")
-VALID_CROSS = frozenset(b"NOCHSR")
+VALID_CROSS = frozenset(b"NOCHSREA")
 VALID_STATE = frozenset(b"LD")
-VALID_CANCEL = frozenset(b"UITSQDZEFKH")
-VALID_LIQ = frozenset(b"AROMCHX")
 
 ENTER_HDR = struct.Struct(">BIBI8sQBBBBB14sH")
 ACC_HDR = struct.Struct(">BQIBI8sQBBQBBBB14sH")
@@ -75,7 +74,7 @@ def parse_enter_order(wire: bytes) -> tuple:
     assert len(wire) >= 47 and wire[0] == ord("O")
     _, user_ref, side, qty, sym_b, price, tif, disp, cap, iso, cross, cid_b, app_len = ENTER_HDR.unpack_from(wire, 0)
     assert app_len <= MAX_APPENDAGE_BYTES and len(wire) == 47 + app_len
-    assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_DISPLAY
+    assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_INBOUND_DISPLAY
     assert cap in VALID_CAP and iso in VALID_ISO and cross in VALID_CROSS
     sym = read_ascii(sym_b, False)
     cid = read_ascii(cid_b, True)
@@ -145,30 +144,30 @@ def run_decode_outbound_100(batch: list) -> int:
         if t == ord("A"):
             _, ts, uref, side, qty, sym_b, px, tif, disp, oref, cap, iso, cross, st, cid_b, alen = ACC_HDR.unpack_from(wire, 0)
             assert alen <= MAX_APPENDAGE_BYTES and len(wire) == 64 + alen
-            assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_DISPLAY
+            assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_OUTBOUND_DISPLAY
             assert cap in VALID_CAP and iso in VALID_ISO and cross in VALID_CROSS and st in VALID_STATE
             read_ascii(sym_b, False)
             read_ascii(cid_b, True)
             cs += uref + qty + px + oref
         elif t == ord("E"):
             _, ts, uref, shares, px, liq, mnum, alen = EXE_STRUCT.unpack_from(wire, 0)
-            assert alen <= MAX_APPENDAGE_BYTES and len(wire) == 36 + alen and liq in VALID_LIQ
+            assert alen <= MAX_APPENDAGE_BYTES and len(wire) == 36 + alen and 0x20 <= liq <= 0x7E
             cs += uref + shares + px + mnum
         elif t == ord("U"):
             _, ts, ouref, nuref, side, qty, sym_b, px, tif, disp, oref, cap, iso, cross, st, cid_b, alen = RPL_HDR.unpack_from(wire, 0)
             assert alen <= MAX_APPENDAGE_BYTES and len(wire) == 68 + alen
-            assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_DISPLAY
+            assert side in VALID_SIDES and tif in VALID_TIF and disp in VALID_OUTBOUND_DISPLAY
             assert cap in VALID_CAP and iso in VALID_ISO and cross in VALID_CROSS and st in VALID_STATE
             read_ascii(sym_b, False)
             read_ascii(cid_b, True)
             cs += ouref + nuref + px + oref
         elif t == ord("C"):
-            assert len(wire) == 18
+            assert len(wire) == 18 or (len(wire) >= 20 and len(wire) == 20 + struct.unpack_from(">H", wire, 18)[0])
             _, ts, uref, dec, rsn = CXL_HDR.unpack_from(wire, 0)
-            assert rsn in VALID_CANCEL
+            assert 0x21 <= rsn <= 0x7E
             cs += uref + dec
         elif t == ord("J"):
-            assert len(wire) == 29
+            assert len(wire) == 29 or (len(wire) >= 31 and len(wire) == 31 + struct.unpack_from(">H", wire, 29)[0])
             _, ts, uref, rsn, cid_b = REJ_HDR.unpack_from(wire, 0)
             read_ascii(cid_b, True)
             cs += uref + rsn

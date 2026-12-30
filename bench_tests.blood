@@ -94,12 +94,14 @@ priv fn bench_build_outbound_batch() -> Vec<Vec<u8>> {
                 user_ref_num: (2_000 + idx).to_u32(),
                 decrement_shares: (25 + idx).to_u32(),
                 reason: CancelReason.UserRequested,
+                appendages: [],
             })
             _ => OutboundMessage.Rejected(OrderRejected {
                 timestamp_ns: ts,
                 user_ref_num: (2_000 + idx).to_u32(),
                 reason: (100 + idx).to_u16(),
                 cl_ord_id: "REJ-2026-0003",
+                appendages: [],
             })
         }
         match try encode_outbound(msg) {
