@@ -2,7 +2,7 @@
 
 Zero-capability (`caps: []`), zero-float **NASDAQ OUCH 5.0** direction-separated binary order-entry codec and **SoupBinTCP 3.00/4.0** packet framer written in [Blood](https://github.com/anomalyco/blood).
 
-> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`); not audited for production trading or exchange-connectivity systems.
+> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`); not audited for production trading or exchange-connectivity systems.
 
 ## Wire-Level Edge Cases: OUCH 5.0 Tag `24` (`GroupId`) & SoupBinTCP Left-Padded Session
 
@@ -61,9 +61,9 @@ pub fn demo_ouch_roundtrip() -> u64 fails { blood_ouch.Error } {
 
 ## Verification & Performance Scorecard
 
-Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+Check/lint/test verified on Blood `0.0.28` `#43475fb3`; fuzz/mutants/benchmarks measured on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floating-point arithmetic |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **14/14** VM & `-O3` native · `--guard=underflow` · `--asan` |
