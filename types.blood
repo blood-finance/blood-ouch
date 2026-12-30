@@ -1,0 +1,627 @@
+namespace blood_ouch
+
+/// Maximum permitted raw appendage byte length on an OUCH 5.0 message (`1 KiB`).
+pub const MAX_APPENDAGE_BYTES: u64 = 1_024
+
+/// Maximum permitted number of decoded TagValue appendages in a single appendage block.
+pub const MAX_APPENDAGE_COUNT: u64 = 64
+
+/// Fixed wire width of an OUCH 5.0 stock symbol field (8 ASCII bytes, right-space-padded).
+pub const SYMBOL_LEN: u64 = 8
+
+/// Fixed wire width of an OUCH 5.0 `ClOrdID` field (14 ASCII bytes, right-space-padded).
+pub const CL_ORD_ID_LEN: u64 = 14
+
+/// Fixed wire width of an OUCH 5.0 `Firm` appendage MPID field (4 ASCII bytes, right-space-padded).
+pub const FIRM_LEN: u64 = 4
+
+/// Implied fixed-point scale for OUCH 5.0 8-byte `Price4` values (`1.0000 = 10_000`).
+pub const PRICE4_SCALE: u64 = 10_000
+
+/// Base wire length of inbound `O` (Enter Order) before optional appendages.
+pub const ENTER_ORDER_BASE_LEN: u64 = 47
+
+/// Base wire length of inbound `U` (Replace Order) before optional appendages.
+pub const REPLACE_ORDER_BASE_LEN: u64 = 40
+
+/// Exact wire length of inbound `X` (Cancel Order).
+pub const CANCEL_ORDER_LEN: u64 = 9
+
+/// Exact wire length of inbound `M` (Modify Order).
+pub const MODIFY_ORDER_LEN: u64 = 10
+
+/// Exact wire length of outbound `S` (System Event).
+pub const SYSTEM_EVENT_LEN: u64 = 10
+
+/// Base wire length of outbound `A` (Order Accepted) before optional appendages.
+pub const ORDER_ACCEPTED_BASE_LEN: u64 = 64
+
+/// Base wire length of outbound `U` (Order Replaced) before optional appendages.
+pub const ORDER_REPLACED_BASE_LEN: u64 = 68
+
+/// Exact wire length of outbound `C` (Order Canceled).
+pub const ORDER_CANCELED_LEN: u64 = 18
+
+/// Base wire length of outbound `E` (Order Executed) before optional appendages.
+pub const ORDER_EXECUTED_BASE_LEN: u64 = 36
+
+/// Exact wire length of outbound `B` (Broken Trade).
+pub const BROKEN_TRADE_LEN: u64 = 36
+
+/// Exact wire length of outbound `J` (Order Rejected).
+pub const ORDER_REJECTED_LEN: u64 = 29
+
+/// OUCH 5.0 appendage tag for `Firm` (4-byte ASCII MPID).
+pub const TAG_FIRM: u8 = 2u8
+
+/// OUCH 5.0 appendage tag for `MinQty` (4-byte big-endian `u32`).
+pub const TAG_MIN_QTY: u8 = 3u8
+
+/// OUCH 5.0 appendage tag for `CustomerType` (1-byte ASCII `'R'`/`'N'`/`'F'`).
+pub const TAG_CUSTOMER_TYPE: u8 = 4u8
+
+/// OUCH 5.0 appendage tag for `MaxFloor` (4-byte big-endian `u32`).
+pub const TAG_MAX_FLOOR: u8 = 5u8
+
+/// OUCH 5.0 appendage tag for `GroupId` (2-byte big-endian `u16`).
+pub const TAG_GROUP_ID: u8 = 18u8
+
+/// Recoverable OUCH 5.0 and SoupBinTCP 4.0 wire parsing, validation, and encoding errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated
+    TrailingBytes
+    UnknownMessageType
+    InvalidSide
+    InvalidTimeInForce
+    InvalidDisplay
+    InvalidCapacity
+    InvalidIsoEligibility
+    InvalidCrossType
+    InvalidOrderState
+    InvalidSystemEvent
+    InvalidCancelReason
+    InvalidLiquidityFlag
+    InvalidBrokenTradeReason
+    InvalidAsciiField
+    FieldTooLong
+    AppendageTooLarge
+    InvalidAppendage
+    InvalidSoupBinPacket
+    InvalidLoginRejectReason
+    InvalidSequenceNumber
+    InvalidPrice
+}
+
+/// Constructs an exact OUCH 5.0 `Price4` integer (`whole * 10_000 + frac4`) with zero floats.
+pub fn price4_from_parts(whole: u64, frac4: u64) -> u64 fails { Error } {
+    if frac4 >= PRICE4_SCALE {
+        fail Error.InvalidPrice
+    }
+    let scaled: u64 = whole.checked_mul(PRICE4_SCALE) catch { _ => fail Error.InvalidPrice }
+    scaled.checked_add(frac4) catch { _ => fail Error.InvalidPrice }
+}
+
+/// Returns the whole-dollar integer component of an OUCH 5.0 `Price4` value.
+pub fn price4_whole(price: u64) -> u64 {
+    price / PRICE4_SCALE
+}
+
+/// Returns the 4-decimal fractional component (`0..=9999`) of an OUCH 5.0 `Price4` value.
+pub fn price4_frac(price: u64) -> u64 {
+    price % PRICE4_SCALE
+}
+
+/// OUCH 5.0 buy/sell side indicator.
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Buy
+    Sell
+    SellShort
+    SellShortExempt
+}
+
+/// Returns the OUCH 5.0 wire byte for `Side` (`'B'`, `'S'`, `'T'`, or `'E'`).
+pub fn Side.to_byte(s: Side) -> u8 {
+    match s {
+        .Buy => 'B'
+        .Sell => 'S'
+        .SellShort => 'T'
+        .SellShortExempt => 'E'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `Side`.
+pub fn Side.from_byte(b: u8) -> Side fails { Error } {
+    match b {
+        'B' => Side.Buy
+        'S' => Side.Sell
+        'T' => Side.SellShort
+        'E' => Side.SellShortExempt
+        _ => fail Error.InvalidSide
+    }
+}
+
+/// OUCH 5.0 time-in-force indicator.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeInForce {
+    Day
+    ImmediateOrCancel
+    Gtx
+    Gtt
+    AfterHours
+}
+
+/// Returns the OUCH 5.0 wire byte for `TimeInForce` (`'0'`, `'3'`, `'5'`, `'6'`, or `'E'`).
+pub fn TimeInForce.to_byte(t: TimeInForce) -> u8 {
+    match t {
+        .Day => '0'
+        .ImmediateOrCancel => '3'
+        .Gtx => '5'
+        .Gtt => '6'
+        .AfterHours => 'E'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `TimeInForce`.
+pub fn TimeInForce.from_byte(b: u8) -> TimeInForce fails { Error } {
+    match b {
+        '0' => TimeInForce.Day
+        '3' => TimeInForce.ImmediateOrCancel
+        '5' => TimeInForce.Gtx
+        '6' => TimeInForce.Gtt
+        'E' => TimeInForce.AfterHours
+        _ => fail Error.InvalidTimeInForce
+    }
+}
+
+/// OUCH 5.0 order display attribute.
+@derive(Copy, Eq, Hash, Show)
+pub enum Display {
+    Visible
+    Hidden
+    NonDisplay
+}
+
+/// Returns the OUCH 5.0 wire byte for `Display` (`'Y'`, `'N'`, or `'Z'`).
+pub fn Display.to_byte(d: Display) -> u8 {
+    match d {
+        .Visible => 'Y'
+        .Hidden => 'N'
+        .NonDisplay => 'Z'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `Display`.
+pub fn Display.from_byte(b: u8) -> Display fails { Error } {
+    match b {
+        'Y' => Display.Visible
+        'N' => Display.Hidden
+        'Z' => Display.NonDisplay
+        _ => fail Error.InvalidDisplay
+    }
+}
+
+/// OUCH 5.0 order capacity indicator.
+@derive(Copy, Eq, Hash, Show)
+pub enum Capacity {
+    Agency
+    Principal
+    RisklessPrincipal
+    Other
+}
+
+/// Returns the OUCH 5.0 wire byte for `Capacity` (`'A'`, `'P'`, `'R'`, or `'O'`).
+pub fn Capacity.to_byte(c: Capacity) -> u8 {
+    match c {
+        .Agency => 'A'
+        .Principal => 'P'
+        .RisklessPrincipal => 'R'
+        .Other => 'O'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `Capacity`.
+pub fn Capacity.from_byte(b: u8) -> Capacity fails { Error } {
+    match b {
+        'A' => Capacity.Agency
+        'P' => Capacity.Principal
+        'R' => Capacity.RisklessPrincipal
+        'O' => Capacity.Other
+        _ => fail Error.InvalidCapacity
+    }
+}
+
+/// OUCH 5.0 Intermarket Sweep Order (ISO) eligibility indicator.
+@derive(Copy, Eq, Hash, Show)
+pub enum IsoEligibility {
+    Eligible
+    NotEligible
+}
+
+/// Returns the OUCH 5.0 wire byte for `IsoEligibility` (`'Y'` or `'N'`).
+pub fn IsoEligibility.to_byte(v: IsoEligibility) -> u8 {
+    match v {
+        .Eligible => 'Y'
+        .NotEligible => 'N'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into an `IsoEligibility`.
+pub fn IsoEligibility.from_byte(b: u8) -> IsoEligibility fails { Error } {
+    match b {
+        'Y' => IsoEligibility.Eligible
+        'N' => IsoEligibility.NotEligible
+        _ => fail Error.InvalidIsoEligibility
+    }
+}
+
+/// OUCH 5.0 cross type indicator.
+@derive(Copy, Eq, Hash, Show)
+pub enum CrossType {
+    Continuous
+    Opening
+    Closing
+    HaltIpo
+    Supplemental
+    Retail
+}
+
+/// Returns the OUCH 5.0 wire byte for `CrossType` (`'N'`, `'O'`, `'C'`, `'H'`, `'S'`, or `'R'`).
+pub fn CrossType.to_byte(c: CrossType) -> u8 {
+    match c {
+        .Continuous => 'N'
+        .Opening => 'O'
+        .Closing => 'C'
+        .HaltIpo => 'H'
+        .Supplemental => 'S'
+        .Retail => 'R'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `CrossType`.
+pub fn CrossType.from_byte(b: u8) -> CrossType fails { Error } {
+    match b {
+        'N' => CrossType.Continuous
+        'O' => CrossType.Opening
+        'C' => CrossType.Closing
+        'H' => CrossType.HaltIpo
+        'S' => CrossType.Supplemental
+        'R' => CrossType.Retail
+        _ => fail Error.InvalidCrossType
+    }
+}
+
+/// OUCH 5.0 outbound order state (`'L'` Live or `'D'` Dead).
+@derive(Copy, Eq, Hash, Show)
+pub enum OrderState {
+    Live
+    Dead
+}
+
+/// Returns the OUCH 5.0 wire byte for `OrderState` (`'L'` or `'D'`).
+pub fn OrderState.to_byte(s: OrderState) -> u8 {
+    match s {
+        .Live => 'L'
+        .Dead => 'D'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into an `OrderState`.
+pub fn OrderState.from_byte(b: u8) -> OrderState fails { Error } {
+    match b {
+        'L' => OrderState.Live
+        'D' => OrderState.Dead
+        _ => fail Error.InvalidOrderState
+    }
+}
+
+/// OUCH 5.0 outbound system event code (`'S'` Start of Day or `'E'` End of Day).
+@derive(Copy, Eq, Hash, Show)
+pub enum SystemEventCode {
+    StartOfDay
+    EndOfDay
+}
+
+/// Returns the OUCH 5.0 wire byte for `SystemEventCode` (`'S'` or `'E'`).
+pub fn SystemEventCode.to_byte(e: SystemEventCode) -> u8 {
+    match e {
+        .StartOfDay => 'S'
+        .EndOfDay => 'E'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `SystemEventCode`.
+pub fn SystemEventCode.from_byte(b: u8) -> SystemEventCode fails { Error } {
+    match b {
+        'S' => SystemEventCode.StartOfDay
+        'E' => SystemEventCode.EndOfDay
+        _ => fail Error.InvalidSystemEvent
+    }
+}
+
+/// OUCH 5.0 outbound order cancel reason code.
+@derive(Copy, Eq, Hash, Show)
+pub enum CancelReason {
+    UserRequested
+    ImmediateOrCancel
+    Timeout
+    Supervisory
+    RegulatoryRestriction
+    SelfMatchPrevention
+    SystemCancel
+    Closed
+    CrossCanceled
+    MarketCollars
+    Halted
+}
+
+/// Returns the OUCH 5.0 wire byte for `CancelReason`.
+pub fn CancelReason.to_byte(r: CancelReason) -> u8 {
+    match r {
+        .UserRequested => 'U'
+        .ImmediateOrCancel => 'I'
+        .Timeout => 'T'
+        .Supervisory => 'S'
+        .RegulatoryRestriction => 'Q'
+        .SelfMatchPrevention => 'D'
+        .SystemCancel => 'Z'
+        .Closed => 'E'
+        .CrossCanceled => 'F'
+        .MarketCollars => 'K'
+        .Halted => 'H'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `CancelReason`.
+pub fn CancelReason.from_byte(b: u8) -> CancelReason fails { Error } {
+    match b {
+        'U' => CancelReason.UserRequested
+        'I' => CancelReason.ImmediateOrCancel
+        'T' => CancelReason.Timeout
+        'S' => CancelReason.Supervisory
+        'Q' => CancelReason.RegulatoryRestriction
+        'D' => CancelReason.SelfMatchPrevention
+        'Z' => CancelReason.SystemCancel
+        'E' => CancelReason.Closed
+        'F' => CancelReason.CrossCanceled
+        'K' => CancelReason.MarketCollars
+        'H' => CancelReason.Halted
+        _ => fail Error.InvalidCancelReason
+    }
+}
+
+/// OUCH 5.0 outbound execution liquidity flag.
+@derive(Copy, Eq, Hash, Show)
+pub enum LiquidityFlag {
+    Added
+    Removed
+    OpeningCross
+    OpeningImbalanceOnly
+    ClosingCross
+    HaltIpoCross
+    ExtendedTradingClose
+}
+
+/// Returns the OUCH 5.0 wire byte for `LiquidityFlag`.
+pub fn LiquidityFlag.to_byte(f: LiquidityFlag) -> u8 {
+    match f {
+        .Added => 'A'
+        .Removed => 'R'
+        .OpeningCross => 'O'
+        .OpeningImbalanceOnly => 'M'
+        .ClosingCross => 'C'
+        .HaltIpoCross => 'H'
+        .ExtendedTradingClose => 'X'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `LiquidityFlag`.
+pub fn LiquidityFlag.from_byte(b: u8) -> LiquidityFlag fails { Error } {
+    match b {
+        'A' => LiquidityFlag.Added
+        'R' => LiquidityFlag.Removed
+        'O' => LiquidityFlag.OpeningCross
+        'M' => LiquidityFlag.OpeningImbalanceOnly
+        'C' => LiquidityFlag.ClosingCross
+        'H' => LiquidityFlag.HaltIpoCross
+        'X' => LiquidityFlag.ExtendedTradingClose
+        _ => fail Error.InvalidLiquidityFlag
+    }
+}
+
+/// OUCH 5.0 outbound broken trade reason code.
+@derive(Copy, Eq, Hash, Show)
+pub enum BrokenTradeReason {
+    Erroneous
+    Consent
+    Supervisory
+    External
+}
+
+/// Returns the OUCH 5.0 wire byte for `BrokenTradeReason` (`'E'`, `'C'`, `'S'`, or `'X'`).
+pub fn BrokenTradeReason.to_byte(r: BrokenTradeReason) -> u8 {
+    match r {
+        .Erroneous => 'E'
+        .Consent => 'C'
+        .Supervisory => 'S'
+        .External => 'X'
+    }
+}
+
+/// Parses an OUCH 5.0 wire byte into a `BrokenTradeReason`.
+pub fn BrokenTradeReason.from_byte(b: u8) -> BrokenTradeReason fails { Error } {
+    match b {
+        'E' => BrokenTradeReason.Erroneous
+        'C' => BrokenTradeReason.Consent
+        'S' => BrokenTradeReason.Supervisory
+        'X' => BrokenTradeReason.External
+        _ => fail Error.InvalidBrokenTradeReason
+    }
+}
+
+/// Typed OUCH 5.0 optional TagValue appendage item.
+@derive(Eq, Show)
+pub enum Appendage {
+    Firm(str)
+    MinQty(u32)
+    CustomerType(u8)
+    MaxFloor(u32)
+    GroupId(u16)
+    Raw { tag: u8, value: Vec<u8> }
+}
+
+/// Inbound `O` (Enter Order) message (`47 + appendages.len()` bytes).
+@derive(Eq, Show)
+pub struct EnterOrder {
+    pub user_ref_num: u32
+    pub side: Side
+    pub quantity: u32
+    pub symbol: str
+    pub price: u64
+    pub time_in_force: TimeInForce
+    pub display: Display
+    pub capacity: Capacity
+    pub intermarket_sweep_eligibility: IsoEligibility
+    pub cross_type: CrossType
+    pub cl_ord_id: str
+    pub appendages: Vec<u8>
+}
+
+/// Inbound `U` (Replace Order) message (`40 + appendages.len()` bytes).
+@derive(Eq, Show)
+pub struct ReplaceOrder {
+    pub orig_user_ref_num: u32
+    pub new_user_ref_num: u32
+    pub quantity: u32
+    pub price: u64
+    pub time_in_force: TimeInForce
+    pub display: Display
+    pub intermarket_sweep_eligibility: IsoEligibility
+    pub cl_ord_id: str
+    pub appendages: Vec<u8>
+}
+
+/// Inbound `X` (Cancel Order) message (`9` bytes; `quantity == 0` is a full cancel).
+@derive(Copy, Eq, Show)
+pub struct CancelOrder {
+    pub user_ref_num: u32
+    pub quantity: u32
+}
+
+/// Inbound `M` (Modify Order) message (`10` bytes).
+@derive(Copy, Eq, Show)
+pub struct ModifyOrder {
+    pub user_ref_num: u32
+    pub side: Side
+    pub quantity: u32
+}
+
+/// Direction-typed inbound OUCH 5.0 message (Client -> Exchange).
+@derive(Eq, Show)
+pub enum InboundMessage {
+    Enter(EnterOrder)
+    Replace(ReplaceOrder)
+    Cancel(CancelOrder)
+    Modify(ModifyOrder)
+}
+
+/// Outbound `S` (System Event) message (`10` bytes).
+@derive(Copy, Eq, Show)
+pub struct SystemEvent {
+    pub timestamp_ns: u64
+    pub event_code: SystemEventCode
+}
+
+/// Outbound `A` (Order Accepted) message (`64 + appendages.len()` bytes).
+@derive(Eq, Show)
+pub struct OrderAccepted {
+    pub timestamp_ns: u64
+    pub user_ref_num: u32
+    pub side: Side
+    pub quantity: u32
+    pub symbol: str
+    pub price: u64
+    pub time_in_force: TimeInForce
+    pub display: Display
+    pub order_ref_num: u64
+    pub capacity: Capacity
+    pub intermarket_sweep_eligibility: IsoEligibility
+    pub cross_type: CrossType
+    pub order_state: OrderState
+    pub cl_ord_id: str
+    pub appendages: Vec<u8>
+}
+
+/// Outbound `U` (Order Replaced) message (`68 + appendages.len()` bytes).
+@derive(Eq, Show)
+pub struct OrderReplaced {
+    pub timestamp_ns: u64
+    pub orig_user_ref_num: u32
+    pub new_user_ref_num: u32
+    pub side: Side
+    pub quantity: u32
+    pub symbol: str
+    pub price: u64
+    pub time_in_force: TimeInForce
+    pub display: Display
+    pub order_ref_num: u64
+    pub capacity: Capacity
+    pub intermarket_sweep_eligibility: IsoEligibility
+    pub cross_type: CrossType
+    pub order_state: OrderState
+    pub cl_ord_id: str
+    pub appendages: Vec<u8>
+}
+
+/// Outbound `C` (Order Canceled) message (`18` bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderCanceled {
+    pub timestamp_ns: u64
+    pub user_ref_num: u32
+    pub decrement_shares: u32
+    pub reason: CancelReason
+}
+
+/// Outbound `E` (Order Executed) message (`36 + appendages.len()` bytes).
+@derive(Eq, Show)
+pub struct OrderExecuted {
+    pub timestamp_ns: u64
+    pub user_ref_num: u32
+    pub executed_shares: u32
+    pub execution_price: u64
+    pub liquidity_flag: LiquidityFlag
+    pub match_number: u64
+    pub appendages: Vec<u8>
+}
+
+/// Outbound `B` (Broken Trade) message (`36` bytes).
+@derive(Eq, Show)
+pub struct BrokenTrade {
+    pub timestamp_ns: u64
+    pub user_ref_num: u32
+    pub match_number: u64
+    pub reason: BrokenTradeReason
+    pub cl_ord_id: str
+}
+
+/// Outbound `J` (Order Rejected) message (`29` bytes; 2-byte big-endian reject `reason`).
+@derive(Eq, Show)
+pub struct OrderRejected {
+    pub timestamp_ns: u64
+    pub user_ref_num: u32
+    pub reason: u16
+    pub cl_ord_id: str
+}
+
+/// Direction-typed outbound OUCH 5.0 message (Exchange -> Client).
+@derive(Eq, Show)
+pub enum OutboundMessage {
+    SystemEvent(SystemEvent)
+    Accepted(OrderAccepted)
+    Replaced(OrderReplaced)
+    Canceled(OrderCanceled)
+    Executed(OrderExecuted)
+    BrokenTrade(BrokenTrade)
+    Rejected(OrderRejected)
+}

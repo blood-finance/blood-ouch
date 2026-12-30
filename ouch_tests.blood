@@ -1,0 +1,1142 @@
+namespace blood_ouch
+
+priv fn must_hex(hex: str) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    assert res is .Ok(_)
+    if res is .Ok(bs) { bs } else { Vec.new<u8>() }
+}
+
+priv fn make_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push(fill)
+    }
+    out
+}
+
+priv fn sample_enter_order(appendages: Vec<u8>) -> EnterOrder {
+    EnterOrder {
+        user_ref_num: 0x01020304u32,
+        side: Side.Buy,
+        quantity: 0x05060708u32,
+        symbol: "AAPL",
+        price: 0x0001020304050607u64,
+        time_in_force: TimeInForce.Day,
+        display: Display.Visible,
+        capacity: Capacity.Agency,
+        intermarket_sweep_eligibility: IsoEligibility.Eligible,
+        cross_type: CrossType.Continuous,
+        cl_ord_id: "ORD-2026-0001",
+        appendages: appendages.clone(),
+    }
+}
+
+priv fn sample_replace_order(appendages: Vec<u8>) -> ReplaceOrder {
+    ReplaceOrder {
+        orig_user_ref_num: 0x11121314u32,
+        new_user_ref_num: 0x21222324u32,
+        quantity: 0x31323334u32,
+        price: 0x0102030405060708u64,
+        time_in_force: TimeInForce.ImmediateOrCancel,
+        display: Display.Hidden,
+        intermarket_sweep_eligibility: IsoEligibility.NotEligible,
+        cl_ord_id: "RPL-0002",
+        appendages: appendages.clone(),
+    }
+}
+
+priv fn sample_order_accepted(appendages: Vec<u8>) -> OrderAccepted {
+    OrderAccepted {
+        timestamp_ns: 0x0102030405060708u64,
+        user_ref_num: 0x11223344u32,
+        side: Side.SellShort,
+        quantity: 0x55667788u32,
+        symbol: "NVDA",
+        price: 0x00000000001C4B4Au64,
+        time_in_force: TimeInForce.Gtx,
+        display: Display.NonDisplay,
+        order_ref_num: 0x99AABBCCDDEEFF01u64,
+        capacity: Capacity.Principal,
+        intermarket_sweep_eligibility: IsoEligibility.NotEligible,
+        cross_type: CrossType.Opening,
+        order_state: OrderState.Live,
+        cl_ord_id: "ACC-1234567890",
+        appendages: appendages.clone(),
+    }
+}
+
+priv fn sample_order_replaced(appendages: Vec<u8>) -> OrderReplaced {
+    OrderReplaced {
+        timestamp_ns: 0x1020304050607080u64,
+        orig_user_ref_num: 0x11223344u32,
+        new_user_ref_num: 0x22334455u32,
+        side: Side.Sell,
+        quantity: 0x33445566u32,
+        symbol: "MSFT",
+        price: 0x00000000003E8FA0u64,
+        time_in_force: TimeInForce.Gtt,
+        display: Display.Visible,
+        order_ref_num: 0xFEDCBA9876543210u64,
+        capacity: Capacity.RisklessPrincipal,
+        intermarket_sweep_eligibility: IsoEligibility.Eligible,
+        cross_type: CrossType.Closing,
+        order_state: OrderState.Dead,
+        cl_ord_id: "RPL-1234",
+        appendages: appendages.clone(),
+    }
+}
+
+// =============================================================================
+// 1. Exact Wire Vectors & Roundtrips for All 4 Inbound + 7 Outbound Messages
+// =============================================================================
+
+test "inbound messages exact wire layouts and roundtrips" {
+    // O: Enter Order (47 bytes base + 12 bytes appendages = 59 bytes)
+    let app: Vec<u8> = encode_appendages([
+        Appendage.Firm("GSCO"),
+        Appendage.MinQty(0x00000064u32),
+    ])?
+    assert app == must_hex("05024753434F050300000064")
+    let enter: EnterOrder = sample_enter_order(app)
+    let enter_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(enter.clone()))?
+    assert enter_wire.len() == ENTER_ORDER_BASE_LEN + 12
+    assert enter_wire[0] == 'O'
+    // Exact big-endian field layout verification
+    assert enter_wire[1..5] == must_hex("01020304")
+    assert enter_wire[5] == 'B'
+    assert enter_wire[6..10] == must_hex("05060708")
+    assert enter_wire[10..18] == b"AAPL    "
+    assert enter_wire[18..26] == must_hex("0001020304050607")
+    assert enter_wire[26] == '0'
+    assert enter_wire[27] == 'Y'
+    assert enter_wire[28] == 'A'
+    assert enter_wire[29] == 'Y'
+    assert enter_wire[30] == 'N'
+    assert enter_wire[31..45] == b"ORD-2026-0001 "
+    assert enter_wire[45..47] == must_hex("000C")
+    assert enter_wire[47..59] == app
+    assert parse_inbound(enter_wire)? == InboundMessage.Enter(enter)
+
+    // Enter Order without appendages (exact 47 bytes)
+    let enter_plain: EnterOrder = sample_enter_order([])
+    let enter_plain_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(enter_plain.clone()))?
+    assert enter_plain_wire.len() == ENTER_ORDER_BASE_LEN
+    assert enter_plain_wire[45..47] == must_hex("0000")
+    assert parse_inbound(enter_plain_wire)? == InboundMessage.Enter(enter_plain)
+
+    // U: Replace Order (40 bytes base + 6 bytes appendage)
+    let rpl_app: Vec<u8> = encode_appendages([Appendage.MaxFloor(500u32)])?
+    let replace: ReplaceOrder = sample_replace_order(rpl_app)
+    let rpl_wire: Vec<u8> = encode_inbound(InboundMessage.Replace(replace.clone()))?
+    assert rpl_wire.len() == REPLACE_ORDER_BASE_LEN + 6
+    assert rpl_wire[0] == 'U'
+    assert rpl_wire[1..5] == must_hex("11121314")
+    assert rpl_wire[5..9] == must_hex("21222324")
+    assert rpl_wire[9..13] == must_hex("31323334")
+    assert rpl_wire[13..21] == must_hex("0102030405060708")
+    assert rpl_wire[21] == '3'
+    assert rpl_wire[22] == 'N'
+    assert rpl_wire[23] == 'N'
+    assert rpl_wire[24..38] == b"RPL-0002      "
+    assert rpl_wire[38..40] == must_hex("0006")
+    assert parse_inbound(rpl_wire)? == InboundMessage.Replace(replace)
+
+    // X: Cancel Order (9 bytes exact: full cancel qty=0 and reduce qty>0)
+    let cancel_full: CancelOrder = CancelOrder { user_ref_num: 0xAABBCCDDu32, quantity: 0u32 }
+    let cxl_wire: Vec<u8> = encode_inbound(InboundMessage.Cancel(cancel_full))?
+    assert cxl_wire == must_hex("58AABBCCDD00000000")
+    assert parse_inbound(cxl_wire)? == InboundMessage.Cancel(cancel_full)
+
+    let cancel_reduce: CancelOrder = CancelOrder { user_ref_num: 0x01020304u32, quantity: 0x000001F4u32 }
+    let cxl_red_wire: Vec<u8> = encode_inbound(InboundMessage.Cancel(cancel_reduce))?
+    assert cxl_red_wire == must_hex("5801020304000001F4")
+    assert parse_inbound(cxl_red_wire)? == InboundMessage.Cancel(cancel_reduce)
+
+    // M: Modify Order (10 bytes exact)
+    let modify: ModifyOrder = ModifyOrder {
+        user_ref_num: 0x12345678u32,
+        side: Side.SellShortExempt,
+        quantity: 0x000003E8u32,
+    }
+    let mod_wire: Vec<u8> = encode_inbound(InboundMessage.Modify(modify))?
+    assert mod_wire == must_hex("4D1234567845000003E8")
+    assert parse_inbound(mod_wire)? == InboundMessage.Modify(modify)
+}
+
+test "outbound messages exact wire layouts and roundtrips" {
+    // S: System Event (10 bytes exact)
+    let sys_start: SystemEvent = SystemEvent {
+        timestamp_ns: 0x0102030405060708u64,
+        event_code: SystemEventCode.StartOfDay,
+    }
+    let sys_wire: Vec<u8> = encode_outbound(OutboundMessage.SystemEvent(sys_start))?
+    assert sys_wire == must_hex("53010203040506070853")
+    assert parse_outbound(sys_wire)? == OutboundMessage.SystemEvent(sys_start)
+
+    let sys_end: SystemEvent = SystemEvent {
+        timestamp_ns: 0x1020304050607080u64,
+        event_code: SystemEventCode.EndOfDay,
+    }
+    let sys_end_wire: Vec<u8> = encode_outbound(OutboundMessage.SystemEvent(sys_end))?
+    assert sys_end_wire == must_hex("53102030405060708045")
+    assert parse_outbound(sys_end_wire)? == OutboundMessage.SystemEvent(sys_end)
+
+    // A: Order Accepted (64 bytes base + 4 bytes GroupId appendage)
+    let acc_app: Vec<u8> = encode_appendages([Appendage.GroupId(0x1234u16)])?
+    let acc: OrderAccepted = sample_order_accepted(acc_app)
+    let acc_wire: Vec<u8> = encode_outbound(OutboundMessage.Accepted(acc.clone()))?
+    assert acc_wire.len() == ORDER_ACCEPTED_BASE_LEN + 4
+    assert acc_wire[0] == 'A'
+    assert acc_wire[1..9] == must_hex("0102030405060708")
+    assert acc_wire[9..13] == must_hex("11223344")
+    assert acc_wire[13] == 'T'
+    assert acc_wire[14..18] == must_hex("55667788")
+    assert acc_wire[18..26] == b"NVDA    "
+    assert acc_wire[26..34] == must_hex("00000000001C4B4A")
+    assert acc_wire[34] == '5'
+    assert acc_wire[35] == 'Z'
+    assert acc_wire[36..44] == must_hex("99AABBCCDDEEFF01")
+    assert acc_wire[44] == 'P'
+    assert acc_wire[45] == 'N'
+    assert acc_wire[46] == 'O'
+    assert acc_wire[47] == 'L'
+    assert acc_wire[48..62] == b"ACC-1234567890"
+    assert acc_wire[62..64] == must_hex("0004")
+    assert acc_wire[64..68] == acc_app
+    assert parse_outbound(acc_wire)? == OutboundMessage.Accepted(acc)
+
+    // U: Order Replaced (68 bytes base + 3 bytes CustomerType appendage)
+    let rpl_app: Vec<u8> = encode_appendages([Appendage.CustomerType('R')])?
+    let rpl: OrderReplaced = sample_order_replaced(rpl_app)
+    let rpl_wire: Vec<u8> = encode_outbound(OutboundMessage.Replaced(rpl.clone()))?
+    assert rpl_wire.len() == ORDER_REPLACED_BASE_LEN + 3
+    assert rpl_wire[0] == 'U'
+    assert rpl_wire[1..9] == must_hex("1020304050607080")
+    assert rpl_wire[9..13] == must_hex("11223344")
+    assert rpl_wire[13..17] == must_hex("22334455")
+    assert rpl_wire[17] == 'S'
+    assert rpl_wire[18..22] == must_hex("33445566")
+    assert rpl_wire[22..30] == b"MSFT    "
+    assert rpl_wire[30..38] == must_hex("00000000003E8FA0")
+    assert rpl_wire[38] == '6'
+    assert rpl_wire[39] == 'Y'
+    assert rpl_wire[40..48] == must_hex("FEDCBA9876543210")
+    assert rpl_wire[48] == 'R'
+    assert rpl_wire[49] == 'Y'
+    assert rpl_wire[50] == 'C'
+    assert rpl_wire[51] == 'D'
+    assert rpl_wire[52..66] == b"RPL-1234      "
+    assert rpl_wire[66..68] == must_hex("0003")
+    assert rpl_wire[68..71] == rpl_app
+    assert parse_outbound(rpl_wire)? == OutboundMessage.Replaced(rpl)
+
+    // C: Order Canceled (18 bytes exact)
+    let cxl: OrderCanceled = OrderCanceled {
+        timestamp_ns: 0x0011223344556677u64,
+        user_ref_num: 0x8899AABBu32,
+        decrement_shares: 0x000000C8u32,
+        reason: CancelReason.UserRequested,
+    }
+    let cxl_wire: Vec<u8> = encode_outbound(OutboundMessage.Canceled(cxl))?
+    assert cxl_wire == must_hex("4300112233445566778899AABB000000C855")
+    assert parse_outbound(cxl_wire)? == OutboundMessage.Canceled(cxl)
+
+    // E: Order Executed (36 bytes base + 6 bytes Firm appendage)
+    let exe_app: Vec<u8> = encode_appendages([Appendage.Firm("NSDQ")])?
+    let exe: OrderExecuted = OrderExecuted {
+        timestamp_ns: 0x0A0B0C0D0E0F1011u64,
+        user_ref_num: 0x21222324u32,
+        executed_shares: 0x00000032u32,
+        execution_price: 0x00000000001C4B4Au64,
+        liquidity_flag: LiquidityFlag.Added,
+        match_number: 0x5152535455565758u64,
+        appendages: exe_app.clone(),
+    }
+    let exe_wire: Vec<u8> = encode_outbound(OutboundMessage.Executed(exe.clone()))?
+    assert exe_wire.len() == ORDER_EXECUTED_BASE_LEN + 6
+    assert exe_wire[0] == 'E'
+    assert exe_wire[1..9] == must_hex("0A0B0C0D0E0F1011")
+    assert exe_wire[9..13] == must_hex("21222324")
+    assert exe_wire[13..17] == must_hex("00000032")
+    assert exe_wire[17..25] == must_hex("00000000001C4B4A")
+    assert exe_wire[25] == 'A'
+    assert exe_wire[26..34] == must_hex("5152535455565758")
+    assert exe_wire[34..36] == must_hex("0006")
+    assert exe_wire[36..42] == exe_app
+    assert parse_outbound(exe_wire)? == OutboundMessage.Executed(exe)
+
+    // B: Broken Trade (36 bytes exact, including empty ClOrdID = 14 spaces)
+    let brk: BrokenTrade = BrokenTrade {
+        timestamp_ns: 0x0102030405060708u64,
+        user_ref_num: 0x090A0B0Cu32,
+        match_number: 0x0D0E0F1011121314u64,
+        reason: BrokenTradeReason.Erroneous,
+        cl_ord_id: "",
+    }
+    let brk_wire: Vec<u8> = encode_outbound(OutboundMessage.BrokenTrade(brk.clone()))?
+    assert brk_wire.len() == BROKEN_TRADE_LEN
+    assert brk_wire[0] == 'B'
+    assert brk_wire[21] == 'E'
+    assert brk_wire[22..36] == b"              "
+    assert parse_outbound(brk_wire)? == OutboundMessage.BrokenTrade(brk)
+
+    // J: Order Rejected (29 bytes exact; 2-byte BE reject reason)
+    let rej: OrderRejected = OrderRejected {
+        timestamp_ns: 0x1122334455667788u64,
+        user_ref_num: 0x99AABBCCu32,
+        reason: 0x0104u16,
+        cl_ord_id: "REJ-ORD-99",
+    }
+    let rej_wire: Vec<u8> = encode_outbound(OutboundMessage.Rejected(rej.clone()))?
+    assert rej_wire.len() == ORDER_REJECTED_LEN
+    assert rej_wire[0] == 'J'
+    assert rej_wire[1..9] == must_hex("1122334455667788")
+    assert rej_wire[9..13] == must_hex("99AABBCC")
+    assert rej_wire[13..15] == must_hex("0104")
+    assert rej_wire[15..29] == b"REJ-ORD-99    "
+    assert parse_outbound(rej_wire)? == OutboundMessage.Rejected(rej)
+}
+
+// =============================================================================
+// 2. Direction Separation, All Enums, and Price4 Helpers
+// =============================================================================
+
+test "direction separation disambiguates U and rejects cross-direction types" {
+    let in_u: Vec<u8> = encode_inbound(InboundMessage.Replace(sample_replace_order([])))?
+    let out_u: Vec<u8> = encode_outbound(OutboundMessage.Replaced(sample_order_replaced([])))?
+    assert in_u.len() == 40
+    assert out_u.len() == 68
+
+    // Inbound 'U' (40B) is truncated as outbound 'U' (68B)
+    assert (try parse_outbound(in_u)) == .Err(Error.Truncated)
+    // Outbound 'U' (68B) has '6'/'Y' (0x3659 = 13913 > 1024) at inbound appendage_len offset 38..40
+    assert (try parse_inbound(out_u)) == .Err(Error.AppendageTooLarge)
+
+    // Cross-direction exclusive message types fail with UnknownMessageType
+    let enter_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(sample_enter_order([])))?
+    let cancel_wire: Vec<u8> = encode_inbound(InboundMessage.Cancel(CancelOrder { user_ref_num: 1u32, quantity: 0u32 }))?
+    let mod_wire: Vec<u8> = encode_inbound(InboundMessage.Modify(ModifyOrder { user_ref_num: 1u32, side: Side.Buy, quantity: 10u32 }))?
+    assert (try parse_outbound(enter_wire)) == .Err(Error.UnknownMessageType)
+    assert (try parse_outbound(cancel_wire)) == .Err(Error.UnknownMessageType)
+    assert (try parse_outbound(mod_wire)) == .Err(Error.UnknownMessageType)
+
+    let sys_wire: Vec<u8> = encode_outbound(OutboundMessage.SystemEvent(SystemEvent { timestamp_ns: 1, event_code: SystemEventCode.StartOfDay }))?
+    let acc_wire: Vec<u8> = encode_outbound(OutboundMessage.Accepted(sample_order_accepted([])))?
+    assert (try parse_inbound(sys_wire)) == .Err(Error.UnknownMessageType)
+    assert (try parse_inbound(acc_wire)) == .Err(Error.UnknownMessageType)
+    assert (try parse_inbound([])) == .Err(Error.Truncated)
+    assert (try parse_outbound([])) == .Err(Error.Truncated)
+}
+
+test "all enum byte conversions and invalid byte rejections" {
+    // Side
+    let sides: Vec<(Side, u8)> = [
+        (Side.Buy, 'B'),
+        (Side.Sell, 'S'),
+        (Side.SellShort, 'T'),
+        (Side.SellShortExempt, 'E'),
+    ]
+    for i in 0..sides.len() {
+        let (v, b) = sides[i]
+        assert v.to_byte() == b
+        assert Side.from_byte(b)? == v
+    }
+    assert (try Side.from_byte('X')) == .Err(Error.InvalidSide)
+
+    // TimeInForce
+    let tifs: Vec<(TimeInForce, u8)> = [
+        (TimeInForce.Day, '0'),
+        (TimeInForce.ImmediateOrCancel, '3'),
+        (TimeInForce.Gtx, '5'),
+        (TimeInForce.Gtt, '6'),
+        (TimeInForce.AfterHours, 'E'),
+    ]
+    for i in 0..tifs.len() {
+        let (v, b) = tifs[i]
+        assert v.to_byte() == b
+        assert TimeInForce.from_byte(b)? == v
+    }
+    assert (try TimeInForce.from_byte('9')) == .Err(Error.InvalidTimeInForce)
+
+    // Display
+    let displays: Vec<(Display, u8)> = [
+        (Display.Visible, 'Y'),
+        (Display.Hidden, 'N'),
+        (Display.NonDisplay, 'Z'),
+    ]
+    for i in 0..displays.len() {
+        let (v, b) = displays[i]
+        assert v.to_byte() == b
+        assert Display.from_byte(b)? == v
+    }
+    assert (try Display.from_byte('Q')) == .Err(Error.InvalidDisplay)
+
+    // Capacity
+    let caps: Vec<(Capacity, u8)> = [
+        (Capacity.Agency, 'A'),
+        (Capacity.Principal, 'P'),
+        (Capacity.RisklessPrincipal, 'R'),
+        (Capacity.Other, 'O'),
+    ]
+    for i in 0..caps.len() {
+        let (v, b) = caps[i]
+        assert v.to_byte() == b
+        assert Capacity.from_byte(b)? == v
+    }
+    assert (try Capacity.from_byte('Z')) == .Err(Error.InvalidCapacity)
+
+    // IsoEligibility
+    assert IsoEligibility.Eligible.to_byte() == 'Y'
+    assert IsoEligibility.NotEligible.to_byte() == 'N'
+    assert IsoEligibility.from_byte('Y')? == IsoEligibility.Eligible
+    assert IsoEligibility.from_byte('N')? == IsoEligibility.NotEligible
+    assert (try IsoEligibility.from_byte('X')) == .Err(Error.InvalidIsoEligibility)
+
+    // CrossType
+    let crosses: Vec<(CrossType, u8)> = [
+        (CrossType.Continuous, 'N'),
+        (CrossType.Opening, 'O'),
+        (CrossType.Closing, 'C'),
+        (CrossType.HaltIpo, 'H'),
+        (CrossType.Supplemental, 'S'),
+        (CrossType.Retail, 'R'),
+    ]
+    for i in 0..crosses.len() {
+        let (v, b) = crosses[i]
+        assert v.to_byte() == b
+        assert CrossType.from_byte(b)? == v
+    }
+    assert (try CrossType.from_byte('X')) == .Err(Error.InvalidCrossType)
+
+    // OrderState
+    assert OrderState.Live.to_byte() == 'L'
+    assert OrderState.Dead.to_byte() == 'D'
+    assert OrderState.from_byte('L')? == OrderState.Live
+    assert OrderState.from_byte('D')? == OrderState.Dead
+    assert (try OrderState.from_byte('X')) == .Err(Error.InvalidOrderState)
+
+    // SystemEventCode
+    assert SystemEventCode.StartOfDay.to_byte() == 'S'
+    assert SystemEventCode.EndOfDay.to_byte() == 'E'
+    assert SystemEventCode.from_byte('S')? == SystemEventCode.StartOfDay
+    assert SystemEventCode.from_byte('E')? == SystemEventCode.EndOfDay
+    assert (try SystemEventCode.from_byte('X')) == .Err(Error.InvalidSystemEvent)
+
+    // CancelReason (all 11 codes)
+    let cancel_reasons: Vec<(CancelReason, u8)> = [
+        (CancelReason.UserRequested, 'U'),
+        (CancelReason.ImmediateOrCancel, 'I'),
+        (CancelReason.Timeout, 'T'),
+        (CancelReason.Supervisory, 'S'),
+        (CancelReason.RegulatoryRestriction, 'Q'),
+        (CancelReason.SelfMatchPrevention, 'D'),
+        (CancelReason.SystemCancel, 'Z'),
+        (CancelReason.Closed, 'E'),
+        (CancelReason.CrossCanceled, 'F'),
+        (CancelReason.MarketCollars, 'K'),
+        (CancelReason.Halted, 'H'),
+    ]
+    for i in 0..cancel_reasons.len() {
+        let (v, b) = cancel_reasons[i]
+        assert v.to_byte() == b
+        assert CancelReason.from_byte(b)? == v
+    }
+    assert (try CancelReason.from_byte('X')) == .Err(Error.InvalidCancelReason)
+
+    // LiquidityFlag (all 7 codes)
+    let liqs: Vec<(LiquidityFlag, u8)> = [
+        (LiquidityFlag.Added, 'A'),
+        (LiquidityFlag.Removed, 'R'),
+        (LiquidityFlag.OpeningCross, 'O'),
+        (LiquidityFlag.OpeningImbalanceOnly, 'M'),
+        (LiquidityFlag.ClosingCross, 'C'),
+        (LiquidityFlag.HaltIpoCross, 'H'),
+        (LiquidityFlag.ExtendedTradingClose, 'X'),
+    ]
+    for i in 0..liqs.len() {
+        let (v, b) = liqs[i]
+        assert v.to_byte() == b
+        assert LiquidityFlag.from_byte(b)? == v
+    }
+    assert (try LiquidityFlag.from_byte('Z')) == .Err(Error.InvalidLiquidityFlag)
+
+    // BrokenTradeReason (all 4 codes)
+    let brks: Vec<(BrokenTradeReason, u8)> = [
+        (BrokenTradeReason.Erroneous, 'E'),
+        (BrokenTradeReason.Consent, 'C'),
+        (BrokenTradeReason.Supervisory, 'S'),
+        (BrokenTradeReason.External, 'X'),
+    ]
+    for i in 0..brks.len() {
+        let (v, b) = brks[i]
+        assert v.to_byte() == b
+        assert BrokenTradeReason.from_byte(b)? == v
+    }
+    assert (try BrokenTradeReason.from_byte('Z')) == .Err(Error.InvalidBrokenTradeReason)
+
+    // LoginRejectReason
+    assert LoginRejectReason.NotAuthorized.to_byte() == 'A'
+    assert LoginRejectReason.SessionNotAvailable.to_byte() == 'S'
+    assert LoginRejectReason.from_byte('A')? == LoginRejectReason.NotAuthorized
+    assert LoginRejectReason.from_byte('S')? == LoginRejectReason.SessionNotAvailable
+    assert (try LoginRejectReason.from_byte('Z')) == .Err(Error.InvalidLoginRejectReason)
+}
+
+test "price4 integer fixed-point helpers and overflow boundaries" {
+    let p: u64 = price4_from_parts(185, 4250)?
+    assert p == 1_854_250
+    assert price4_whole(p) == 185
+    assert price4_frac(p) == 4250
+
+    let max_frac: u64 = price4_from_parts(0, 9999)?
+    assert max_frac == 9999
+    assert price4_whole(max_frac) == 0
+    assert price4_frac(max_frac) == 9999
+
+    // frac4 == 10_000 must fail
+    assert (try price4_from_parts(1, 10_000)) == .Err(Error.InvalidPrice)
+
+    // Exact u64::MAX boundary: 1844674407370955 * 10_000 + 1615 == u64::MAX
+    let max_whole: u64 = std.u64.MAX / PRICE4_SCALE
+    let max_rem: u64 = std.u64.MAX % PRICE4_SCALE
+    assert price4_from_parts(max_whole, max_rem)? == std.u64.MAX
+    // +1 overflows checked_add
+    assert (try price4_from_parts(max_whole, max_rem + 1)) == .Err(Error.InvalidPrice)
+    // max_whole + 1 overflows checked_mul
+    assert (try price4_from_parts(max_whole + 1, 0)) == .Err(Error.InvalidPrice)
+}
+
+// =============================================================================
+// 3. Strict Field Validation, Bounds, Truncation, and Trailing-Byte Rejections
+// =============================================================================
+
+test "strict ascii field validation rejects truncation, control bytes, and invalid padding" {
+    // Valid exact max lengths: 8-char symbol and 14-char cl_ord_id with boundary printable ASCII 0x20/0x7E
+    let max_enter: EnterOrder = EnterOrder {
+        user_ref_num: 1u32,
+        side: Side.Buy,
+        quantity: 100u32,
+        symbol: "~BRK A~1",
+        price: 10_000u64,
+        time_in_force: TimeInForce.Day,
+        display: Display.Visible,
+        capacity: Capacity.Other,
+        intermarket_sweep_eligibility: IsoEligibility.Eligible,
+        cross_type: CrossType.Retail,
+        cl_ord_id: "0123456789ABCD",
+        appendages: [],
+    }
+    let max_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(max_enter.clone()))?
+    assert parse_inbound(max_wire)? == InboundMessage.Enter(max_enter)
+
+    // Symbol > 8 bytes rejected (zero silent truncation)
+    let long_sym: EnterOrder = sample_enter_order([])
+    long_sym.symbol = "ABCDEFGHI"
+    assert (try encode_inbound(InboundMessage.Enter(long_sym))) == .Err(Error.FieldTooLong)
+
+    // ClOrdID > 14 bytes rejected (zero silent truncation)
+    let long_cid: EnterOrder = sample_enter_order([])
+    long_cid.cl_ord_id = "0123456789ABCDE"
+    assert (try encode_inbound(InboundMessage.Enter(long_cid))) == .Err(Error.FieldTooLong)
+
+    // Empty symbol, leading space, trailing space rejected on encode
+    let empty_sym: EnterOrder = sample_enter_order([])
+    empty_sym.symbol = ""
+    assert (try encode_inbound(InboundMessage.Enter(empty_sym))) == .Err(Error.InvalidAsciiField)
+
+    let lead_sym: EnterOrder = sample_enter_order([])
+    lead_sym.symbol = " AAPL"
+    assert (try encode_inbound(InboundMessage.Enter(lead_sym))) == .Err(Error.InvalidAsciiField)
+
+    let trail_sym: EnterOrder = sample_enter_order([])
+    trail_sym.symbol = "AAPL "
+    assert (try encode_inbound(InboundMessage.Enter(trail_sym))) == .Err(Error.InvalidAsciiField)
+
+    // Trailing space on ClOrdID rejected on encode
+    let trail_cid: EnterOrder = sample_enter_order([])
+    trail_cid.cl_ord_id = "ORD "
+    assert (try encode_inbound(InboundMessage.Enter(trail_cid))) == .Err(Error.InvalidAsciiField)
+
+    // Control byte 0x1F, DEL 0x7F, non-ASCII 0x80 rejected on encode
+    let ctrl_low: EnterOrder = sample_enter_order([])
+    ctrl_low.symbol = "AA\x1FL"
+    assert (try encode_inbound(InboundMessage.Enter(ctrl_low))) == .Err(Error.InvalidAsciiField)
+
+    let ctrl_del: EnterOrder = sample_enter_order([])
+    ctrl_del.symbol = "AA\x7FL"
+    assert (try encode_inbound(InboundMessage.Enter(ctrl_del))) == .Err(Error.InvalidAsciiField)
+
+    // Wire decode rejections: control byte 0x1F, 0x7F, 0x80 in symbol and cl_ord_id, leading space / blank symbol
+    let base_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(sample_enter_order([])))?
+    let bad_low: Vec<u8> = base_wire.clone()
+    bad_low[10] = 0x1Fu8
+    assert (try parse_inbound(bad_low)) == .Err(Error.InvalidAsciiField)
+
+    let bad_del: Vec<u8> = base_wire.clone()
+    bad_del[11] = 0x7Fu8
+    assert (try parse_inbound(bad_del)) == .Err(Error.InvalidAsciiField)
+
+    let bad_hi: Vec<u8> = base_wire.clone()
+    bad_hi[31] = 0x80u8
+    assert (try parse_inbound(bad_hi)) == .Err(Error.InvalidAsciiField)
+
+    let bad_lead: Vec<u8> = base_wire.clone()
+    bad_lead[10] = ' '
+    assert (try parse_inbound(bad_lead)) == .Err(Error.InvalidAsciiField)
+
+    let blank_sym: Vec<u8> = base_wire.clone()
+    for i in 10..18 {
+        blank_sym[i] = ' '
+    }
+    assert (try parse_inbound(blank_sym)) == .Err(Error.InvalidAsciiField)
+}
+
+test "truncation, trailing bytes, bad enums, and appendage length enforcement" {
+    let enter_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(sample_enter_order([0x05u8, 0x03u8, 0, 0, 0, 10])))?
+    // Every prefix truncation fails with Truncated
+    for cut in 0..enter_wire.len() {
+        assert (try parse_inbound(enter_wire[0..cut])) == .Err(Error.Truncated)
+    }
+    // Trailing byte fails with TrailingBytes
+    let extra: Vec<u8> = enter_wire.clone()
+    extra.push(0x00u8)
+    assert (try parse_inbound(extra)) == .Err(Error.TrailingBytes)
+
+    // Invalid enum bytes at every enum offset of EnterOrder
+    let enum_offsets: Vec<(u64, Error)> = [
+        (5, Error.InvalidSide),
+        (26, Error.InvalidTimeInForce),
+        (27, Error.InvalidDisplay),
+        (28, Error.InvalidCapacity),
+        (29, Error.InvalidIsoEligibility),
+        (30, Error.InvalidCrossType),
+    ]
+    for i in 0..enum_offsets.len() {
+        let (off, expected_err) = enum_offsets[i]
+        let bad: Vec<u8> = enter_wire.clone()
+        bad[off] = '?'
+        assert (try parse_inbound(bad)) == .Err(expected_err)
+    }
+
+    // Fixed-length inbound X (9B) and M (10B) truncation & trailing byte
+    let cxl_wire: Vec<u8> = encode_inbound(InboundMessage.Cancel(CancelOrder { user_ref_num: 1u32, quantity: 0u32 }))?
+    assert (try parse_inbound(cxl_wire[0..8])) == .Err(Error.Truncated)
+    let cxl_extra: Vec<u8> = cxl_wire.clone()
+    cxl_extra.push(0u8)
+    assert (try parse_inbound(cxl_extra)) == .Err(Error.TrailingBytes)
+
+    let mod_wire: Vec<u8> = encode_inbound(InboundMessage.Modify(ModifyOrder { user_ref_num: 1u32, side: Side.Buy, quantity: 5u32 }))?
+    assert (try parse_inbound(mod_wire[0..9])) == .Err(Error.Truncated)
+    let mod_extra: Vec<u8> = mod_wire.clone()
+    mod_extra.push(0u8)
+    assert (try parse_inbound(mod_extra)) == .Err(Error.TrailingBytes)
+    let mod_bad_side: Vec<u8> = mod_wire.clone()
+    mod_bad_side[5] = '?'
+    assert (try parse_inbound(mod_bad_side)) == .Err(Error.InvalidSide)
+
+    // Outbound truncation & trailing bytes across all 7 types
+    let out_msgs: Vec<OutboundMessage> = [
+        OutboundMessage.SystemEvent(SystemEvent { timestamp_ns: 1, event_code: SystemEventCode.StartOfDay }),
+        OutboundMessage.Accepted(sample_order_accepted([])),
+        OutboundMessage.Replaced(sample_order_replaced([])),
+        OutboundMessage.Canceled(OrderCanceled { timestamp_ns: 1, user_ref_num: 2u32, decrement_shares: 3u32, reason: CancelReason.Timeout }),
+        OutboundMessage.Executed(OrderExecuted { timestamp_ns: 1, user_ref_num: 2u32, executed_shares: 3u32, execution_price: 10_000, liquidity_flag: LiquidityFlag.Removed, match_number: 4, appendages: [] }),
+        OutboundMessage.BrokenTrade(BrokenTrade { timestamp_ns: 1, user_ref_num: 2u32, match_number: 4, reason: BrokenTradeReason.Consent, cl_ord_id: "B1" }),
+        OutboundMessage.Rejected(OrderRejected { timestamp_ns: 1, user_ref_num: 2u32, reason: 7u16, cl_ord_id: "J1" }),
+    ]
+    for i in 0..out_msgs.len() {
+        let w: Vec<u8> = encode_outbound(out_msgs[i].clone())?
+        assert (try parse_outbound(w[0..w.len() - 1])) == .Err(Error.Truncated)
+        let w_extra: Vec<u8> = w.clone()
+        w_extra.push(0xAAu8)
+        assert (try parse_outbound(w_extra)) == .Err(Error.TrailingBytes)
+    }
+
+    // Exact MAX_APPENDAGE_BYTES (1024) accepted; 1025 rejected on both encode and parse
+    let max_app: Vec<u8> = make_bytes(MAX_APPENDAGE_BYTES, 0x41u8)
+    let ok_1024: EnterOrder = sample_enter_order(max_app)
+    let ok_1024_wire: Vec<u8> = encode_inbound(InboundMessage.Enter(ok_1024.clone()))?
+    assert ok_1024_wire.len() == ENTER_ORDER_BASE_LEN + MAX_APPENDAGE_BYTES
+    assert parse_inbound(ok_1024_wire)? == InboundMessage.Enter(ok_1024)
+
+    let too_big_app: Vec<u8> = make_bytes(MAX_APPENDAGE_BYTES + 1, 0x41u8)
+    assert (try encode_inbound(InboundMessage.Enter(sample_enter_order(too_big_app)))) == .Err(Error.AppendageTooLarge)
+    assert (try encode_inbound(InboundMessage.Replace(sample_replace_order(too_big_app)))) == .Err(Error.AppendageTooLarge)
+    assert (try encode_outbound(OutboundMessage.Accepted(sample_order_accepted(too_big_app)))) == .Err(Error.AppendageTooLarge)
+    assert (try encode_outbound(OutboundMessage.Replaced(sample_order_replaced(too_big_app)))) == .Err(Error.AppendageTooLarge)
+    assert (try encode_outbound(OutboundMessage.Executed(OrderExecuted {
+        timestamp_ns: 1,
+        user_ref_num: 1u32,
+        executed_shares: 1u32,
+        execution_price: 10_000,
+        liquidity_flag: LiquidityFlag.Added,
+        match_number: 1,
+        appendages: too_big_app,
+    }))) == .Err(Error.AppendageTooLarge)
+
+    // Wire declaring appendage_len = 1025 (0x0401) rejected on parse
+    let bad_app_len: Vec<u8> = encode_inbound(InboundMessage.Enter(sample_enter_order([])))?
+    bad_app_len[45] = 0x04u8
+    bad_app_len[46] = 0x01u8
+    assert (try parse_inbound(bad_app_len)) == .Err(Error.AppendageTooLarge)
+}
+
+// =============================================================================
+// 4. Typed OUCH 5.0 Appendage TLV Codec & Boundary Tests
+// =============================================================================
+
+test "typed appendages roundtrip and strict validation" {
+    let raw_254: Vec<u8> = make_bytes(254, 0xABu8)
+    let items: Vec<Appendage> = [
+        Appendage.Firm("NSDQ"),
+        Appendage.MinQty(0x01020304u32),
+        Appendage.CustomerType('R'),
+        Appendage.CustomerType('N'),
+        Appendage.CustomerType('F'),
+        Appendage.MaxFloor(0x05060708u32),
+        Appendage.GroupId(0xBEEFu16),
+        Appendage.Raw { tag: 99u8, value: [] },
+        Appendage.Raw { tag: 200u8, value: raw_254.clone() },
+    ]
+    let encoded: Vec<u8> = encode_appendages(items.clone())?
+    let decoded: Vec<Appendage> = parse_appendages(encoded)?
+    assert decoded == items
+
+    // Exact MAX_APPENDAGE_COUNT (64) passes; 65 fails on encode and parse
+    let ok_64: Vec<Appendage> = []
+    for _ in 0..MAX_APPENDAGE_COUNT {
+        ok_64.push(Appendage.CustomerType('R'))
+    }
+    let enc_64: Vec<u8> = encode_appendages(ok_64.clone())?
+    assert enc_64.len() == 64 * 3
+    assert parse_appendages(enc_64.clone())? == ok_64
+
+    let bad_65: Vec<Appendage> = ok_64.clone()
+    bad_65.push(Appendage.CustomerType('N'))
+    assert (try encode_appendages(bad_65)) == .Err(Error.AppendageTooLarge)
+
+    let raw_65: Vec<u8> = enc_64.clone()
+    raw_65.push(2u8)
+    raw_65.push(TAG_CUSTOMER_TYPE)
+    raw_65.push('N')
+    assert (try parse_appendages(raw_65)) == .Err(Error.AppendageTooLarge)
+
+    // Exact MAX_APPENDAGE_BYTES (1024) via Raw entries (4 * (2 + 254) = 1024) passes; +1 fails
+    let exact_1024: Vec<Appendage> = [
+        Appendage.Raw { tag: 90u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 91u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 92u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 93u8, value: raw_254.clone() },
+    ]
+    let enc_1024: Vec<u8> = encode_appendages(exact_1024.clone())?
+    assert enc_1024.len() == MAX_APPENDAGE_BYTES
+    assert parse_appendages(enc_1024.clone())? == exact_1024
+
+    // Overflowing MAX_APPENDAGE_BYTES on encode for each variant type
+    let near_full: Vec<Appendage> = [
+        Appendage.Raw { tag: 90u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 91u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 92u8, value: raw_254.clone() },
+        Appendage.Raw { tag: 93u8, value: make_bytes(252, 0x11u8) },
+    ] // total = 768 + 254 = 1022 bytes (2 bytes free)
+    let over_firm: Vec<Appendage> = near_full.clone()
+    over_firm.push(Appendage.Firm("ABCD"))
+    assert (try encode_appendages(over_firm)) == .Err(Error.AppendageTooLarge)
+
+    let over_min: Vec<Appendage> = near_full.clone()
+    over_min.push(Appendage.MinQty(1u32))
+    assert (try encode_appendages(over_min)) == .Err(Error.AppendageTooLarge)
+
+    let over_ct: Vec<Appendage> = near_full.clone()
+    over_ct.push(Appendage.CustomerType('R'))
+    assert (try encode_appendages(over_ct)) == .Err(Error.AppendageTooLarge)
+
+    let over_mf: Vec<Appendage> = near_full.clone()
+    over_mf.push(Appendage.MaxFloor(1u32))
+    assert (try encode_appendages(over_mf)) == .Err(Error.AppendageTooLarge)
+
+    let over_gid: Vec<Appendage> = near_full.clone()
+    over_gid.push(Appendage.GroupId(1u16))
+    assert (try encode_appendages(over_gid)) == .Err(Error.AppendageTooLarge)
+
+    let over_raw: Vec<Appendage> = near_full.clone()
+    over_raw.push(Appendage.Raw { tag: 99u8, value: [1u8] })
+    assert (try encode_appendages(over_raw)) == .Err(Error.AppendageTooLarge)
+
+    // Raw 1025 bytes (5 valid Raw items totaling 1025 bytes, well under MAX_APPENDAGE_COUNT=64) fails parse_appendages
+    let raw_1025: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_APPENDAGE_BYTES + 1)
+    for k in 0..5 {
+        raw_1025.push_byte(204u8)
+        raw_1025.push_byte((90 + k).to_u8())
+        raw_1025.push_bytes(make_bytes(203, 0x01u8))
+    }
+    assert raw_1025.len() == MAX_APPENDAGE_BYTES + 1
+    assert (try parse_appendages(raw_1025)) == .Err(Error.AppendageTooLarge)
+
+    // Reject Raw using known tags, Raw > 254 value bytes, invalid CustomerType
+    assert (try encode_appendages([Appendage.Raw { tag: TAG_FIRM, value: b"ABCD" }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.Raw { tag: TAG_MIN_QTY, value: [0, 0, 0, 1] }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.Raw { tag: TAG_CUSTOMER_TYPE, value: b"R" }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.Raw { tag: TAG_MAX_FLOOR, value: [0, 0, 0, 1] }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.Raw { tag: TAG_GROUP_ID, value: [0, 1] }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.Raw { tag: 99u8, value: make_bytes(255, 0x01u8) }])) == .Err(Error.InvalidAppendage)
+    assert (try encode_appendages([Appendage.CustomerType('X')])) == .Err(Error.InvalidAppendage)
+
+    // Parse rejections: opt_len == 0, truncated opt_len, wrong sizes for each known tag, invalid CustomerType byte
+    assert (try parse_appendages([0x00u8])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x05u8, TAG_MIN_QTY, 0, 0, 1])) == .Err(Error.Truncated)
+    assert (try parse_appendages([0x04u8, TAG_FIRM, 'A', 'B', 'C'])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x04u8, TAG_MIN_QTY, 0, 0, 1])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x03u8, TAG_CUSTOMER_TYPE, 'R', 'N'])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x02u8, TAG_CUSTOMER_TYPE, 'X'])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x04u8, TAG_MAX_FLOOR, 0, 0, 1])) == .Err(Error.InvalidAppendage)
+    assert (try parse_appendages([0x04u8, TAG_GROUP_ID, 0, 0, 1])) == .Err(Error.InvalidAppendage)
+}
+
+// =============================================================================
+// 5. SoupBinTCP 4.0 Framing, Streaming Deframer, and OUCH-over-SoupBin Helpers
+// =============================================================================
+
+test "soupbin all 8 packet types, streaming deframer, and strict bounds" {
+    // Heartbeats & Logout (3 bytes exact)
+    let r_wire: Vec<u8> = encode_soupbin(SoupBinPacket.ClientHeartbeat)?
+    assert r_wire == must_hex("000152")
+    assert decode_soupbin(r_wire)? == SoupBinPacket.ClientHeartbeat
+
+    let h_wire: Vec<u8> = encode_soupbin(SoupBinPacket.ServerHeartbeat)?
+    assert h_wire == must_hex("000148")
+    assert decode_soupbin(h_wire)? == SoupBinPacket.ServerHeartbeat
+
+    let o_wire: Vec<u8> = encode_soupbin(SoupBinPacket.Logout)?
+    assert o_wire == must_hex("00014F")
+    assert decode_soupbin(o_wire)? == SoupBinPacket.Logout
+
+    // Login Request ('L', 49 bytes total, packet_length = 47)
+    let login_req: LoginRequest = LoginRequest {
+        username: "TRADER",
+        password: "SECRET99",
+        requested_session: "",
+        requested_seq_num: 0u64,
+    }
+    let l_wire: Vec<u8> = encode_soupbin(SoupBinPacket.LoginRequest(login_req.clone()))?
+    assert l_wire.len() == 49
+    assert l_wire[0..3] == must_hex("002F4C")
+    assert l_wire[3..9] == b"TRADER"
+    assert l_wire[9..19] == b"SECRET99  "
+    assert l_wire[19..29] == b"          "
+    assert l_wire[29..49] == b"                   0"
+    assert decode_soupbin(l_wire)? == SoupBinPacket.LoginRequest(login_req)
+
+    // Login Accepted ('A', 33 bytes total, packet_length = 31) including u64::MAX exact 20 digits
+    let login_acc: LoginAccepted = LoginAccepted {
+        session: "NSDQ-01",
+        sequence_number: std.u64.MAX,
+    }
+    let a_wire: Vec<u8> = encode_soupbin(SoupBinPacket.LoginAccepted(login_acc.clone()))?
+    assert a_wire.len() == 33
+    assert a_wire[0..3] == must_hex("001F41")
+    assert a_wire[3..13] == b"NSDQ-01   "
+    assert a_wire[13..33] == b"18446744073709551615"
+    assert decode_soupbin(a_wire)? == SoupBinPacket.LoginAccepted(login_acc)
+
+    // Login Rejected ('J', 4 bytes total, packet_length = 2)
+    let j_auth: Vec<u8> = encode_soupbin(SoupBinPacket.LoginRejected(LoginRejectReason.NotAuthorized))?
+    assert j_auth == must_hex("00024A41")
+    assert decode_soupbin(j_auth)? == SoupBinPacket.LoginRejected(LoginRejectReason.NotAuthorized)
+
+    let j_sess: Vec<u8> = encode_soupbin(SoupBinPacket.LoginRejected(LoginRejectReason.SessionNotAvailable))?
+    assert j_sess == must_hex("00024A53")
+    assert decode_soupbin(j_sess)? == SoupBinPacket.LoginRejected(LoginRejectReason.SessionNotAvailable)
+
+    // UnsequencedData ('U') & SequencedData ('S') including exact MAX_SOUPBIN_PAYLOAD (4096)
+    let max_pay: Vec<u8> = make_bytes(MAX_SOUPBIN_PAYLOAD, 0x5Au8)
+    let u_max: Vec<u8> = encode_soupbin(SoupBinPacket.UnsequencedData(max_pay.clone()))?
+    assert u_max.len() == 3 + MAX_SOUPBIN_PAYLOAD
+    assert decode_soupbin(u_max)? == SoupBinPacket.UnsequencedData(max_pay.clone())
+
+    let s_max: Vec<u8> = encode_soupbin(SoupBinPacket.SequencedData(max_pay.clone()))?
+    assert s_max.len() == 3 + MAX_SOUPBIN_PAYLOAD
+    assert decode_soupbin(s_max)? == SoupBinPacket.SequencedData(max_pay)
+
+    // Payload 4097 rejected on both encode and decode
+    let over_pay: Vec<u8> = make_bytes(MAX_SOUPBIN_PAYLOAD + 1, 0x5Au8)
+    assert (try encode_soupbin(SoupBinPacket.UnsequencedData(over_pay.clone()))) == .Err(Error.InvalidSoupBinPacket)
+    assert (try encode_soupbin(SoupBinPacket.SequencedData(over_pay))) == .Err(Error.InvalidSoupBinPacket)
+    assert (try decode_soupbin([0x10u8, 0x02u8, 'U'])) == .Err(Error.InvalidSoupBinPacket) // packet_len = 4098 => payload 4097
+
+    // Error cases: <3 bytes, packet_len == 0, unknown type, non-empty heartbeat/logout, bad seq
+    assert (try decode_soupbin([])) == .Err(Error.Truncated)
+    assert (try decode_soupbin([0x00u8, 0x01u8])) == .Err(Error.Truncated)
+    assert (try decode_soupbin([0x00u8, 0x00u8, 'R'])) == .Err(Error.InvalidSoupBinPacket)
+    assert (try decode_soupbin([0x00u8, 0x01u8, 'Z'])) == .Err(Error.InvalidSoupBinPacket)
+    assert (try decode_soupbin([0x00u8, 0x02u8, 'R', 0x00u8])) == .Err(Error.TrailingBytes)
+    assert (try decode_soupbin([0x00u8, 0x02u8, 'H', 0x00u8])) == .Err(Error.TrailingBytes)
+    assert (try decode_soupbin([0x00u8, 0x02u8, 'O', 0x00u8])) == .Err(Error.TrailingBytes)
+    assert (try decode_soupbin([0x00u8, 0x01u8, 'R', 0x00u8])) == .Err(Error.TrailingBytes)
+    assert (try decode_soupbin([0x00u8, 0x02u8, 'J', 'Z'])) == .Err(Error.InvalidLoginRejectReason)
+    assert (try decode_soupbin([0x00u8, 0x01u8, 'J'])) == .Err(Error.Truncated)
+
+    // Invalid 20-byte ASCII sequence numbers: all spaces, non-digit below '0', above '9', overflow u64::MAX + 1
+    let bad_seq_blank: Vec<u8> = a_wire.clone()
+    for i in 13..33 {
+        bad_seq_blank[i] = ' '
+    }
+    assert (try decode_soupbin(bad_seq_blank)) == .Err(Error.InvalidSequenceNumber)
+
+    let bad_seq_low: Vec<u8> = a_wire.clone()
+    bad_seq_low[32] = '/' // '0' - 1
+    assert (try decode_soupbin(bad_seq_low)) == .Err(Error.InvalidSequenceNumber)
+
+    let bad_seq_hi: Vec<u8> = a_wire.clone()
+    bad_seq_hi[32] = ':' // '9' + 1
+    assert (try decode_soupbin(bad_seq_hi)) == .Err(Error.InvalidSequenceNumber)
+
+    let bad_seq_ovf_add: Vec<u8> = a_wire.clone()
+    bad_seq_ovf_add[32] = '6' // 18446744073709551616 == u64::MAX + 1
+    assert (try decode_soupbin(bad_seq_ovf_add)) == .Err(Error.InvalidSequenceNumber)
+
+    let bad_seq_ovf_mul: Vec<u8> = a_wire.clone()
+    bad_seq_ovf_mul[13] = '9' // 98446744073709551615 overflows checked_mul(10)
+    assert (try decode_soupbin(bad_seq_ovf_mul)) == .Err(Error.InvalidSequenceNumber)
+
+    // Streaming multi-frame deframer (`decode_soupbin_next`)
+    let enter_msg: InboundMessage = InboundMessage.Enter(sample_enter_order([]))
+    let framed_in: Vec<u8> = frame_inbound(enter_msg)?
+    assert unframe_inbound(framed_in.clone())? == enter_msg
+    assert (try unframe_outbound(framed_in.clone())) == .Err(Error.InvalidSoupBinPacket)
+
+    let sys_msg: OutboundMessage = OutboundMessage.SystemEvent(SystemEvent { timestamp_ns: 42, event_code: SystemEventCode.StartOfDay })
+    let framed_out: Vec<u8> = frame_outbound(sys_msg)?
+    assert unframe_outbound(framed_out.clone())? == sys_msg
+    assert (try unframe_inbound(framed_out.clone())) == .Err(Error.InvalidSoupBinPacket)
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_bytes(r_wire)
+    stream.push_bytes(framed_in)
+    stream.push_bytes(framed_out)
+    let stream_vec: Vec<u8> = stream.into_vec()
+
+    // Partial prefixes return .None cleanly
+    assert decode_soupbin_next(stream_vec[0..0], 0)? == .None
+    assert decode_soupbin_next(stream_vec[0..1], 0)? == .None
+    assert decode_soupbin_next(stream_vec[0..2], 0)? == .None
+    assert decode_soupbin_next(stream_vec[0..10], 3)? == .None
+
+    // Full stream deframes all 3 packets in order
+    let off: u64 = 0
+    let step1: Option<(SoupBinPacket, u64)> = decode_soupbin_next(stream_vec, off)?
+    assert step1 is .Some((SoupBinPacket.ClientHeartbeat, 3))
+    off = 3
+    let step2: Option<(SoupBinPacket, u64)> = decode_soupbin_next(stream_vec, off)?
+    assert step2 is .Some(_)
+    if step2 is .Some((pkt2, next2)) {
+        assert pkt2 is .UnsequencedData(_)
+        off = next2
+    }
+    let step3: Option<(SoupBinPacket, u64)> = decode_soupbin_next(stream_vec, off)?
+    assert step3 is .Some(_)
+    if step3 is .Some((pkt3, next3)) {
+        assert pkt3 is .SequencedData(_)
+        off = next3
+    }
+    assert off == stream_vec.len()
+    assert decode_soupbin_next(stream_vec, off)? == .None
+
+    // Out-of-range offset and zero-length header fail immediately
+    assert (try decode_soupbin_next(stream_vec, stream_vec.len() + 1)) == .Err(Error.InvalidSoupBinPacket)
+    assert (try decode_soupbin_next([0x00u8, 0x00u8], 0)) == .Err(Error.InvalidSoupBinPacket)
+}
+
+// =============================================================================
+// 6. Seeded Structure-Aware & Random Fuzz Test
+// =============================================================================
+
+test "seeded fuzz: ouch 5.0 and soupbin mutations, truncations, and random bytes never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let side: Side = match t.pick(4) {
+            0 => Side.Buy
+            1 => Side.Sell
+            2 => Side.SellShort
+            _ => Side.SellShortExempt
+        }
+        let tif: TimeInForce = match t.pick(5) {
+            0 => TimeInForce.Day
+            1 => TimeInForce.ImmediateOrCancel
+            2 => TimeInForce.Gtx
+            3 => TimeInForce.Gtt
+            _ => TimeInForce.AfterHours
+        }
+        let disp: Display = match t.pick(3) {
+            0 => Display.Visible
+            1 => Display.Hidden
+            _ => Display.NonDisplay
+        }
+        let cap: Capacity = match t.pick(4) {
+            0 => Capacity.Agency
+            1 => Capacity.Principal
+            2 => Capacity.RisklessPrincipal
+            _ => Capacity.Other
+        }
+        let iso: IsoEligibility = if t.pick(2) == 0 { IsoEligibility.Eligible } else { IsoEligibility.NotEligible }
+        let cross: CrossType = match t.pick(6) {
+            0 => CrossType.Continuous
+            1 => CrossType.Opening
+            2 => CrossType.Closing
+            3 => CrossType.HaltIpo
+            4 => CrossType.Supplemental
+            _ => CrossType.Retail
+        }
+        let sym: str = match t.pick(4) {
+            0 => "AAPL"
+            1 => "MSFT"
+            2 => "NVDA"
+            _ => "BRK.B"
+        }
+        let app: Vec<u8> = if t.pick(2) == 0 {
+            []
+        } else {
+            encode_appendages([
+                Appendage.Firm("NSDQ"),
+                Appendage.MinQty((t.pick(500) + 1).to_u32()),
+            ])?
+        }
+
+        // Roundtrip an inbound message + SoupBin 'U' frame
+        let in_msg: InboundMessage = match t.pick(4) {
+            0 => InboundMessage.Enter(EnterOrder {
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                side,
+                quantity: (t.pick(10_000) + 1).to_u32(),
+                symbol: sym.clone(),
+                price: (t.pick(500_000) + 1) * 100,
+                time_in_force: tif,
+                display: disp,
+                capacity: cap,
+                intermarket_sweep_eligibility: iso,
+                cross_type: cross,
+                cl_ord_id: "FUZZ-ORD-1",
+                appendages: app.clone(),
+            })
+            1 => InboundMessage.Replace(ReplaceOrder {
+                orig_user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                new_user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                quantity: (t.pick(10_000) + 1).to_u32(),
+                price: (t.pick(500_000) + 1) * 100,
+                time_in_force: tif,
+                display: disp,
+                intermarket_sweep_eligibility: iso,
+                cl_ord_id: "FUZZ-RPL-1",
+                appendages: app.clone(),
+            })
+            2 => InboundMessage.Cancel(CancelOrder {
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                quantity: t.pick(1_000).to_u32(),
+            })
+            _ => InboundMessage.Modify(ModifyOrder {
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                side,
+                quantity: (t.pick(1_000) + 1).to_u32(),
+            })
+        }
+        let in_wire: Vec<u8> = encode_inbound(in_msg.clone())?
+        assert parse_inbound(in_wire.clone())? == in_msg
+        let in_frame: Vec<u8> = frame_inbound(in_msg.clone())?
+        assert unframe_inbound(in_frame.clone())? == in_msg
+
+        // Prefix truncation on inbound wire & SoupBin frame must fail cleanly
+        let in_cut: u64 = t.pick(in_wire.len())
+        assert (try parse_inbound(in_wire[0..in_cut])).is_err()
+        let f_cut: u64 = t.pick(in_frame.len())
+        assert (try decode_soupbin(in_frame[0..f_cut])).is_err()
+
+        // Roundtrip an outbound message + SoupBin 'S' frame
+        let out_msg: OutboundMessage = match t.pick(7) {
+            0 => OutboundMessage.SystemEvent(SystemEvent {
+                timestamp_ns: t.pick(1_000_000_000),
+                event_code: if t.pick(2) == 0 { SystemEventCode.StartOfDay } else { SystemEventCode.EndOfDay },
+            })
+            1 => OutboundMessage.Accepted(OrderAccepted {
+                timestamp_ns: t.pick(1_000_000_000),
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                side,
+                quantity: (t.pick(10_000) + 1).to_u32(),
+                symbol: sym,
+                price: (t.pick(500_000) + 1) * 100,
+                time_in_force: tif,
+                display: disp,
+                order_ref_num: t.pick(10_000_000) + 1,
+                capacity: cap,
+                intermarket_sweep_eligibility: iso,
+                cross_type: cross,
+                order_state: if t.pick(2) == 0 { OrderState.Live } else { OrderState.Dead },
+                cl_ord_id: "FUZZ-ACC-1",
+                appendages: app.clone(),
+            })
+            2 => OutboundMessage.Replaced(OrderReplaced {
+                timestamp_ns: t.pick(1_000_000_000),
+                orig_user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                new_user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                side,
+                quantity: (t.pick(10_000) + 1).to_u32(),
+                symbol: sym,
+                price: (t.pick(500_000) + 1) * 100,
+                time_in_force: tif,
+                display: disp,
+                order_ref_num: t.pick(10_000_000) + 1,
+                capacity: cap,
+                intermarket_sweep_eligibility: iso,
+                cross_type: cross,
+                order_state: OrderState.Live,
+                cl_ord_id: "FUZZ-RPL-2",
+                appendages: app.clone(),
+            })
+            3 => OutboundMessage.Canceled(OrderCanceled {
+                timestamp_ns: t.pick(1_000_000_000),
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                decrement_shares: t.pick(5_000).to_u32(),
+                reason: CancelReason.UserRequested,
+            })
+            4 => OutboundMessage.Executed(OrderExecuted {
+                timestamp_ns: t.pick(1_000_000_000),
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                executed_shares: (t.pick(5_000) + 1).to_u32(),
+                execution_price: (t.pick(500_000) + 1) * 100,
+                liquidity_flag: LiquidityFlag.Added,
+                match_number: t.pick(10_000_000) + 1,
+                appendages: app,
+            })
+            5 => OutboundMessage.BrokenTrade(BrokenTrade {
+                timestamp_ns: t.pick(1_000_000_000),
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                match_number: t.pick(10_000_000) + 1,
+                reason: BrokenTradeReason.Erroneous,
+                cl_ord_id: "FUZZ-BRK",
+            })
+            _ => OutboundMessage.Rejected(OrderRejected {
+                timestamp_ns: t.pick(1_000_000_000),
+                user_ref_num: (t.pick(100_000) + 1).to_u32(),
+                reason: t.pick(65_536).to_u16(),
+                cl_ord_id: "FUZZ-REJ",
+            })
+        }
+        let out_wire: Vec<u8> = encode_outbound(out_msg.clone())?
+        assert parse_outbound(out_wire.clone())? == out_msg
+        let out_frame: Vec<u8> = frame_outbound(out_msg.clone())?
+        assert unframe_outbound(out_frame)? == out_msg
+        let out_cut: u64 = t.pick(out_wire.len())
+        assert (try parse_outbound(out_wire[0..out_cut])).is_err()
+
+        // Arbitrary random byte buffers must never trap in any decoder
+        let rlen: u64 = t.pick(96)
+        let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rlen)
+        for _ in 0..rlen {
+            rbuf.push_byte(t.pick(256).to_u8())
+        }
+        let _ = try parse_inbound(rbuf)
+        let _ = try parse_outbound(rbuf)
+        let _ = try parse_appendages(rbuf)
+        let _ = try decode_soupbin(rbuf)
+        let _ = try decode_soupbin_next(rbuf, 0)
+    }
+    assert seed < std.u64.MAX
+}

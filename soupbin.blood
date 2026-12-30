@@ -1,0 +1,278 @@
+namespace blood_ouch
+
+/// Maximum permitted SoupBinTCP payload byte length (excluding the 2-byte length and 1-byte type).
+pub const MAX_SOUPBIN_PAYLOAD: u64 = 4_096
+
+/// SoupBinTCP 4.0 login reject reason code (`'A'` Not Authorized or `'S'` Session Not Available).
+@derive(Copy, Eq, Hash, Show)
+pub enum LoginRejectReason {
+    NotAuthorized
+    SessionNotAvailable
+}
+
+/// Returns the SoupBinTCP wire byte for `LoginRejectReason` (`'A'` or `'S'`).
+pub fn LoginRejectReason.to_byte(r: LoginRejectReason) -> u8 {
+    match r {
+        .NotAuthorized => 'A'
+        .SessionNotAvailable => 'S'
+    }
+}
+
+/// Parses a SoupBinTCP wire byte into a `LoginRejectReason`.
+pub fn LoginRejectReason.from_byte(b: u8) -> LoginRejectReason fails { Error } {
+    match b {
+        'A' => LoginRejectReason.NotAuthorized
+        'S' => LoginRejectReason.SessionNotAvailable
+        _ => fail Error.InvalidLoginRejectReason
+    }
+}
+
+/// SoupBinTCP 4.0 `L` (Login Request) payload (`46` bytes).
+@derive(Eq, Show)
+pub struct LoginRequest {
+    pub username: str
+    pub password: str
+    pub requested_session: str
+    pub requested_seq_num: u64
+}
+
+/// SoupBinTCP 4.0 `A` (Login Accepted) payload (`30` bytes).
+@derive(Eq, Show)
+pub struct LoginAccepted {
+    pub session: str
+    pub sequence_number: u64
+}
+
+/// SoupBinTCP 4.0 framed packet (`2-byte BE length + 1-byte packet type + payload`).
+@derive(Eq, Show)
+pub enum SoupBinPacket {
+    UnsequencedData(Vec<u8>)
+    SequencedData(Vec<u8>)
+    ClientHeartbeat
+    ServerHeartbeat
+    LoginRequest(LoginRequest)
+    LoginAccepted(LoginAccepted)
+    LoginRejected(LoginRejectReason)
+    Logout
+}
+
+priv const SOUPBIN_USERNAME_LEN: u64 = 6
+priv const SOUPBIN_PASSWORD_LEN: u64 = 10
+priv const SOUPBIN_SESSION_LEN: u64 = 10
+priv const SOUPBIN_SEQ_LEN: u64 = 20
+priv const SOUPBIN_LOGIN_REQ_PAYLOAD_LEN: u64 = 46
+priv const SOUPBIN_LOGIN_ACC_PAYLOAD_LEN: u64 = 30
+
+priv fn push_seq_20(mut out: std.bytes.Bytes, value: u64) {
+    let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SOUPBIN_SEQ_LEN)
+    digits.push_u64(value)
+    let n: u64 = digits.len()
+    for _ in n..SOUPBIN_SEQ_LEN {
+        out.push_byte(' ')
+    }
+    out.push_bytes(digits)
+}
+
+priv fn read_seq_20(data: [u8], off: u64) -> u64 fails { Error } {
+    let slice: [u8] = data[off..off + SOUPBIN_SEQ_LEN]
+    let idx: u64 = 0
+    while idx < SOUPBIN_SEQ_LEN && slice[idx] == ' ' {
+        idx += 1
+    }
+    if idx == SOUPBIN_SEQ_LEN {
+        fail Error.InvalidSequenceNumber
+    }
+    let acc: u64 = 0
+    while idx < SOUPBIN_SEQ_LEN {
+        let ch: u8 = slice[idx]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidSequenceNumber
+        }
+        let mul: u64 = acc.checked_mul(10) catch { _ => fail Error.InvalidSequenceNumber }
+        acc = mul.checked_add((ch - '0').to_u64()) catch { _ => fail Error.InvalidSequenceNumber }
+        idx += 1
+    }
+    acc
+}
+
+priv fn push_soupbin_header(mut out: std.bytes.Bytes, pkt_type: u8, payload_len: u64) {
+    let packet_len: u16 = (1 + payload_len).to_u16()
+    push_u16_be(mut out, packet_len)
+    out.push_byte(pkt_type)
+}
+
+priv fn validate_soupbin_packet_len(packet_len: u64) fails { Error } {
+    if packet_len == 0 || packet_len - 1 > MAX_SOUPBIN_PAYLOAD {
+        fail Error.InvalidSoupBinPacket
+    }
+}
+
+priv fn encode_soupbin_data(pkt_type: u8, payload: [u8]) -> Vec<u8> fails { Error } {
+    if payload.len() > MAX_SOUPBIN_PAYLOAD {
+        fail Error.InvalidSoupBinPacket
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + payload.len())
+    push_soupbin_header(mut out, pkt_type, payload.len())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encodes a `SoupBinPacket` into a canonical big-endian SoupBinTCP 4.0 wire frame.
+pub fn encode_soupbin(pkt: SoupBinPacket) -> Vec<u8> fails { Error } {
+    match pkt {
+        .UnsequencedData(payload) => encode_soupbin_data('U', payload)?
+        .SequencedData(payload) => encode_soupbin_data('S', payload)?
+        .ClientHeartbeat => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+            push_soupbin_header(mut out, 'R', 0)
+            out.into_vec()
+        }
+        .ServerHeartbeat => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+            push_soupbin_header(mut out, 'H', 0)
+            out.into_vec()
+        }
+        .LoginRequest(req) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + SOUPBIN_LOGIN_REQ_PAYLOAD_LEN)
+            push_soupbin_header(mut out, 'L', SOUPBIN_LOGIN_REQ_PAYLOAD_LEN)
+            push_ascii_padded(mut out, req.username, SOUPBIN_USERNAME_LEN, false)?
+            push_ascii_padded(mut out, req.password, SOUPBIN_PASSWORD_LEN, false)?
+            push_ascii_padded(mut out, req.requested_session, SOUPBIN_SESSION_LEN, true)?
+            push_seq_20(mut out, req.requested_seq_num)
+            out.into_vec()
+        }
+        .LoginAccepted(acc) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)
+            push_soupbin_header(mut out, 'A', SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)
+            push_ascii_padded(mut out, acc.session, SOUPBIN_SESSION_LEN, false)?
+            push_seq_20(mut out, acc.sequence_number)
+            out.into_vec()
+        }
+        .LoginRejected(reason) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+            push_soupbin_header(mut out, 'J', 1)
+            out.push_byte(reason.to_byte())
+            out.into_vec()
+        }
+        .Logout => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+            push_soupbin_header(mut out, 'O', 0)
+            out.into_vec()
+        }
+    }
+}
+
+priv fn decode_soupbin_body(pkt_type: u8, payload: [u8]) -> SoupBinPacket fails { Error } {
+    match pkt_type {
+        'U' => {
+            let data: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+            data.push_bytes(payload)
+            SoupBinPacket.UnsequencedData(move data)
+        }
+        'S' => {
+            let data: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+            data.push_bytes(payload)
+            SoupBinPacket.SequencedData(move data)
+        }
+        'R' => {
+            if payload.len() != 0 {
+                fail Error.TrailingBytes
+            }
+            SoupBinPacket.ClientHeartbeat
+        }
+        'H' => {
+            if payload.len() != 0 {
+                fail Error.TrailingBytes
+            }
+            SoupBinPacket.ServerHeartbeat
+        }
+        'O' => {
+            if payload.len() != 0 {
+                fail Error.TrailingBytes
+            }
+            SoupBinPacket.Logout
+        }
+        'L' => {
+            check_exact_len(payload.len(), SOUPBIN_LOGIN_REQ_PAYLOAD_LEN)?
+            SoupBinPacket.LoginRequest(LoginRequest {
+                username: read_ascii_padded(payload, 0, SOUPBIN_USERNAME_LEN, false)?,
+                password: read_ascii_padded(payload, 6, SOUPBIN_PASSWORD_LEN, false)?,
+                requested_session: read_ascii_padded(payload, 16, SOUPBIN_SESSION_LEN, true)?,
+                requested_seq_num: read_seq_20(payload, 26)?,
+            })
+        }
+        'A' => {
+            check_exact_len(payload.len(), SOUPBIN_LOGIN_ACC_PAYLOAD_LEN)?
+            SoupBinPacket.LoginAccepted(LoginAccepted {
+                session: read_ascii_padded(payload, 0, SOUPBIN_SESSION_LEN, false)?,
+                sequence_number: read_seq_20(payload, 10)?,
+            })
+        }
+        'J' => {
+            check_exact_len(payload.len(), 1)?
+            SoupBinPacket.LoginRejected(LoginRejectReason.from_byte(payload[0])?)
+        }
+        _ => fail Error.InvalidSoupBinPacket
+    }
+}
+
+/// Decodes a single complete SoupBinTCP 4.0 wire frame, rejecting truncated or trailing bytes.
+pub fn decode_soupbin(frame: [u8]) -> SoupBinPacket fails { Error } {
+    if frame.len() < 3 {
+        fail Error.Truncated
+    }
+    let packet_len: u64 = read_u16_be(frame, 0).to_u64()
+    validate_soupbin_packet_len(packet_len)?
+    let total_len: u64 = 2 + packet_len
+    check_exact_len(frame.len(), total_len)?
+    decode_soupbin_body(frame[2], frame[3..total_len])?
+}
+
+/// Attempts to decode the next SoupBinTCP 4.0 frame from `stream` starting at `offset`.
+/// Returns `.None` if `stream` does not yet hold a complete frame at `offset`, or
+/// `.Some((packet, next_offset))` on success. Fails immediately on malformed headers or payloads.
+pub fn decode_soupbin_next(stream: [u8], offset: u64) -> Option<(SoupBinPacket, u64)> fails { Error } {
+    if offset > stream.len() {
+        fail Error.InvalidSoupBinPacket
+    }
+    let available: u64 = stream.len() - offset
+    if available < 2 {
+        return .None
+    }
+    let packet_len: u64 = read_u16_be(stream, offset).to_u64()
+    validate_soupbin_packet_len(packet_len)?
+    let total_len: u64 = 2 + packet_len
+    if available < total_len {
+        return .None
+    }
+    let pkt: SoupBinPacket = decode_soupbin_body(stream[offset + 2], stream[offset + 3..offset + total_len])?
+    .Some((pkt, offset + total_len))
+}
+
+/// Encodes an inbound OUCH 5.0 message wrapped in a SoupBinTCP `'U'` (Unsequenced Data) frame.
+pub fn frame_inbound(msg: InboundMessage) -> Vec<u8> fails { Error } {
+    let payload: Vec<u8> = encode_inbound(msg)?
+    encode_soupbin(SoupBinPacket.UnsequencedData(move payload))?
+}
+
+/// Encodes an outbound OUCH 5.0 message wrapped in a SoupBinTCP `'S'` (Sequenced Data) frame.
+pub fn frame_outbound(msg: OutboundMessage) -> Vec<u8> fails { Error } {
+    let payload: Vec<u8> = encode_outbound(msg)?
+    encode_soupbin(SoupBinPacket.SequencedData(move payload))?
+}
+
+/// Decodes a SoupBinTCP `'U'` (Unsequenced Data) frame directly into an inbound OUCH 5.0 message.
+pub fn unframe_inbound(frame: [u8]) -> InboundMessage fails { Error } {
+    match decode_soupbin(frame)? {
+        .UnsequencedData(payload) => parse_inbound(payload)?
+        _ => fail Error.InvalidSoupBinPacket
+    }
+}
+
+/// Decodes a SoupBinTCP `'S'` (Sequenced Data) frame directly into an outbound OUCH 5.0 message.
+pub fn unframe_outbound(frame: [u8]) -> OutboundMessage fails { Error } {
+    match decode_soupbin(frame)? {
+        .SequencedData(payload) => parse_outbound(payload)?
+        _ => fail Error.InvalidSoupBinPacket
+    }
+}

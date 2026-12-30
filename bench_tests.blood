@@ -1,0 +1,200 @@
+namespace blood_ouch
+
+priv fn bench_symbol(idx: u64) -> str {
+    match idx % 4 {
+        0 => "AAPL"
+        1 => "MSFT"
+        2 => "NVDA"
+        _ => "AMZN"
+    }
+}
+
+priv fn bench_side(idx: u64) -> Side {
+    match idx % 4 {
+        0 => Side.Buy
+        1 => Side.Sell
+        2 => Side.SellShort
+        _ => Side.SellShortExempt
+    }
+}
+
+priv fn bench_enter_order(idx: u64) -> InboundMessage {
+    let app: Vec<u8> = if idx % 4 == 0 {
+        [0x05u8, TAG_MIN_QTY, 0x00u8, 0x00u8, 0x00u8, 0x64u8]
+    } else {
+        []
+    }
+    InboundMessage.Enter(EnterOrder {
+        user_ref_num: (1_000 + idx).to_u32(),
+        side: bench_side(idx),
+        quantity: (100 + idx * 10).to_u32(),
+        symbol: bench_symbol(idx),
+        price: 1_854_250 + idx * 25,
+        time_in_force: TimeInForce.Day,
+        display: Display.Visible,
+        capacity: Capacity.Agency,
+        intermarket_sweep_eligibility: IsoEligibility.Eligible,
+        cross_type: CrossType.Continuous,
+        cl_ord_id: "ORD-2026-0001",
+        appendages: app,
+    })
+}
+
+priv fn bench_build_outbound_batch() -> Vec<Vec<u8>> {
+    let batch: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(100)
+    for idx in 0..100 {
+        let ts: u64 = 34_200_000_000_000 + idx * 1_000
+        let msg: OutboundMessage = match idx % 5 {
+            0 => OutboundMessage.Accepted(OrderAccepted {
+                timestamp_ns: ts,
+                user_ref_num: (2_000 + idx).to_u32(),
+                side: bench_side(idx),
+                quantity: (100 + idx * 5).to_u32(),
+                symbol: bench_symbol(idx),
+                price: 1_854_250 + idx * 25,
+                time_in_force: TimeInForce.Day,
+                display: Display.Visible,
+                order_ref_num: 900_000 + idx,
+                capacity: Capacity.Agency,
+                intermarket_sweep_eligibility: IsoEligibility.Eligible,
+                cross_type: CrossType.Continuous,
+                order_state: OrderState.Live,
+                cl_ord_id: "ORD-2026-0001",
+                appendages: [],
+            })
+            1 => OutboundMessage.Executed(OrderExecuted {
+                timestamp_ns: ts,
+                user_ref_num: (2_000 + idx).to_u32(),
+                executed_shares: (50 + idx).to_u32(),
+                execution_price: 1_854_300 + idx * 10,
+                liquidity_flag: LiquidityFlag.Added,
+                match_number: 700_000 + idx,
+                appendages: [],
+            })
+            2 => OutboundMessage.Replaced(OrderReplaced {
+                timestamp_ns: ts,
+                orig_user_ref_num: (2_000 + idx).to_u32(),
+                new_user_ref_num: (3_000 + idx).to_u32(),
+                side: bench_side(idx),
+                quantity: (200 + idx * 5).to_u32(),
+                symbol: bench_symbol(idx),
+                price: 1_855_000 + idx * 25,
+                time_in_force: TimeInForce.Day,
+                display: Display.Visible,
+                order_ref_num: 950_000 + idx,
+                capacity: Capacity.Principal,
+                intermarket_sweep_eligibility: IsoEligibility.NotEligible,
+                cross_type: CrossType.Continuous,
+                order_state: OrderState.Live,
+                cl_ord_id: "RPL-2026-0002",
+                appendages: [],
+            })
+            3 => OutboundMessage.Canceled(OrderCanceled {
+                timestamp_ns: ts,
+                user_ref_num: (2_000 + idx).to_u32(),
+                decrement_shares: (25 + idx).to_u32(),
+                reason: CancelReason.UserRequested,
+            })
+            _ => OutboundMessage.Rejected(OrderRejected {
+                timestamp_ns: ts,
+                user_ref_num: (2_000 + idx).to_u32(),
+                reason: (100 + idx).to_u16(),
+                cl_ord_id: "REJ-2026-0003",
+            })
+        }
+        match try encode_outbound(msg) {
+            .Ok(wire) => batch.push(wire)
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    batch
+}
+
+priv fn run_roundtrip_enter_order_100() -> u64 {
+    let checksum: u64 = 0
+    for idx in 0..100 {
+        let msg: InboundMessage = bench_enter_order(idx)
+        match try encode_inbound(msg) {
+            .Ok(wire) => match try parse_inbound(wire) {
+                .Ok(InboundMessage.Enter(dec)) => {
+                    checksum += dec.user_ref_num.to_u64()
+                        + dec.quantity.to_u64()
+                        + dec.price
+                        + dec.appendages.len()
+                }
+                _ => {
+                    assert false
+                }
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    checksum
+}
+
+priv fn run_decode_outbound_100(batch: Vec<Vec<u8>>) -> u64 {
+    let checksum: u64 = 0
+    for idx in 0..100 {
+        match try parse_outbound(batch[idx]) {
+            .Ok(.Accepted(m)) => {
+                checksum += m.user_ref_num.to_u64() + m.quantity.to_u64() + m.price + m.order_ref_num
+            }
+            .Ok(.Executed(m)) => {
+                checksum += m.user_ref_num.to_u64() + m.executed_shares.to_u64() + m.execution_price + m.match_number
+            }
+            .Ok(.Replaced(m)) => {
+                checksum += m.orig_user_ref_num.to_u64() + m.new_user_ref_num.to_u64() + m.price + m.order_ref_num
+            }
+            .Ok(.Canceled(m)) => {
+                checksum += m.user_ref_num.to_u64() + m.decrement_shares.to_u64()
+            }
+            .Ok(.Rejected(m)) => {
+                checksum += m.user_ref_num.to_u64() + m.reason.to_u64()
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+    checksum
+}
+
+test "benchmark workloads produce exact deterministic checksums" {
+    let in_cs: u64 = run_roundtrip_enter_order_100()
+    // Pre-computed exact sum across 100 EnterOrder messages:
+    // sum(1000+i) = 104950, sum(100+10i) = 59500, sum(1854250+25i) = 185548750, appendages = 25*6 = 150
+    // total = 185713350
+    assert in_cs == 185_713_350
+
+    let batch: Vec<Vec<u8>> = bench_build_outbound_batch()
+    let out_cs: u64 = run_decode_outbound_100(batch)
+    // Accepted (20): sum(user_ref+qty+price+ord_ref)
+    // Executed (20): sum(user_ref+exec_shares+exec_px+match_num)
+    // Replaced (20): sum(orig_ref+new_ref+price+ord_ref)
+    // Canceled (20): sum(user_ref+dec_shares)
+    // Rejected (20): sum(user_ref+reason)
+    assert out_cs == 162_611_310
+}
+
+/// Benchmarks encoding and decoding 100 OUCH 5.0 `EnterOrder` (`O`) messages roundtrip.
+pub fn bench_roundtrip_enter_order_100(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += run_roundtrip_enter_order_100()
+    }
+    acc.black_box()
+}
+
+/// Benchmarks decoding a mixed 100-message OUCH 5.0 outbound batch (`A`/`E`/`U`/`C`/`J`).
+pub fn bench_decode_outbound_100(mut b: std.perf.Bencher) -> u64 {
+    let batch: Vec<Vec<u8>> = bench_build_outbound_batch()
+    let acc: u64 = 0
+    while b.step() {
+        acc += run_decode_outbound_100(batch)
+    }
+    acc.black_box()
+}
