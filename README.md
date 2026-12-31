@@ -47,6 +47,25 @@ Reproduce all 14 protocol/framing test suites locally with `blood test`.
 blood pkg add github:blood-finance/blood-ouch@v0.1.0 --name blood_ouch
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_ouch"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-ouch"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_ouch
+```
+
 ## Quick Example
 
 ```blood
@@ -130,7 +149,7 @@ See [bench/compare/README.md](bench/compare/README.md) for the reproducible comp
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
